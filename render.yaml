@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: review-desk
+    runtime: python
+    plan: free
+    buildCommand: echo "nothing to build"
+    startCommand: python server.py
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: OPENAI_IMAGE_MODEL
+        value: gpt-image-2
+      - key: OPENAI_IMAGE_QUALITY
+        value: medium
+      - key: MAX_IMAGES_PER_HOUR
+        value: 30
