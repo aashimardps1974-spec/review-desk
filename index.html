@@ -1,0 +1,1142 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head><script>
+/* OpenAI edition: replaces the Claude-only runtime with calls to the local server (server.py). */
+(function(){
+const toURL=b=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result);f.readAsDataURL(b)});
+const hdr=()=>{const h={"Content-Type":"application/json"};try{const p=sessionStorage.getItem("rd.pw");if(p)h["X-App-Password"]=p}catch(e){}return h};
+async function ask(){try{sessionStorage.removeItem("rd.pw")}catch(e){}const p=window.prompt("Enter the access password for Review Desk");if(p){try{sessionStorage.setItem("rd.pw",p)}catch(e){}return true}return false}
+async function post(u,b,retry){let r;try{r=await fetch(u,{method:"POST",headers:hdr(),body:JSON.stringify(b)})}catch(e){const x=new Error("server not reachable");x.code="no_server";throw x}
+ const j=await r.json().catch(()=>({}));if(r.status===401&&!retry&&await ask())return post(u,b,true);if(!r.ok){const e=new Error(j.error||("HTTP "+r.status));e.code=j.code||"server_error";throw e}return j}
+const sample=async(input,opts)=>{opts=opts||{};const msgs=typeof input==="string"?[{role:"user",content:input}]:input;const images=await Promise.all((opts.images||[]).map(toURL));const j=await post("/api/chat",{messages:msgs,images});return{text:j.text,truncated:false}};
+sample.json=async(p,o)=>{o=o||{};const images=await Promise.all((o.images||[]).map(toURL));const j=await post("/api/chat",{messages:[{role:"user",content:p}],images,json:true});let t=String(j.text||"").trim().replace(/^```(?:json)?/i,"").replace(/```$/,"").trim();return JSON.parse(t)};
+sample.limits=async()=>({images:true});
+const dl={save:async({filename,data})=>{
+ const file=new File([data],filename,{type:data.type||"application/octet-stream"});
+ const touch=!!(window.matchMedia&&matchMedia("(pointer:coarse)").matches);
+ if(touch){
+  if(navigator.canShare&&navigator.canShare({files:[file]})){try{await navigator.share({files:[file],title:filename});return}catch(e){if(e&&e.name==="AbortError"){const x=new Error("declined");x.code="declined";throw x}}}
+  const x=new Error("use press and hold");x.code="unavailable";throw x}
+ const u=URL.createObjectURL(data);const a=document.createElement("a");a.href=u;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),4000)}};
+/* Voice: the browser's own speech recognition (works on Chrome, Edge and Android; Safari on iPhone has limited support) */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+const dict=SR?(()=>{let rec=null,fcb=()=>{},scb=()=>{};
+ const lang=()=>({en:"en-IN",hi:"hi-IN",es:"es-ES",fr:"fr-FR",ja:"ja-JP"})[(function(){try{return localStorage.getItem("rd.lang")}catch(e){return null}})()||"en"]||"en-US";
+ return{onFinal:f=>{fcb=f},onState:f=>{scb=f},
+  start(){return new Promise((res,rej)=>{try{rec=new SR();rec.lang=lang();rec.interimResults=false;rec.continuous=false;
+   rec.onresult=e=>{for(let i=e.resultIndex;i<e.results.length;i++){if(e.results[i].isFinal)fcb({text:e.results[i][0].transcript})}};
+   rec.onstart=()=>{scb({state:"listening"});res()};
+   rec.onerror=e=>{scb({state:"idle",reason:e.error});if(e.error==="not-allowed"||e.error==="service-not-allowed"){const x=new Error("denied");x.code="not_granted";rej(x)}};
+   rec.onend=()=>scb({state:"idle",reason:"stopped"});rec.start()}catch(e){rej(e)}})},
+  stop(){try{rec&&rec.stop()}catch(e){}return Promise.resolve()}}})():null;
+window.claude={use:async n=>n==="sample"?sample:n==="downloads"?dl:n==="dictation"?dict:null};
+/* Real image generation: OpenAI image edit */
+window.RD_IMAGE_EDIT=async(baseCanvas,prompt,changes)=>{
+ const s=Math.min(1,1536/Math.max(baseCanvas.width,baseCanvas.height));const c=document.createElement("canvas");c.width=Math.round(baseCanvas.width*s);c.height=Math.round(baseCanvas.height*s);c.getContext("2d").drawImage(baseCanvas,0,0,c.width,c.height);
+ const ar=c.width/c.height;const size=ar>1.25?"1536x1024":ar<0.8?"1024x1536":"1024x1024";
+ const orig=c.toDataURL("image/png");
+ const gen=async(img,p)=>{const st=await post("/api/edit",{image:img,prompt:p,size});for(let i=0;i<160;i++){await new Promise(r=>setTimeout(r,3000));let r;try{r=await fetch("/api/job?id="+encodeURIComponent(st.job),{headers:hdr()})}catch(e){continue}const j=await r.json().catch(()=>({}));if(j.status==="done")return j.result.image;if(j.status==="error"){const e=new Error(j.error||"image failed");e.code=j.code||"server_error";throw e}}throw new Error("timeout")};
+ let out=await gen(orig,prompt);
+ /* self-check: a vision model compares the result with the original and lists any requested change that is missing or any text that was altered; one repair pass fixes them */
+ try{
+  const list=(changes||[]).map((x,i)=>(i+1)+". "+x).join("\n");
+  const chk=await post("/api/chat",{messages:[{role:"user",content:"Check each change. Image 1 is the ORIGINAL design. Image 2 is the EDITED result. These changes were requested:\n"+list+"\nFor each one decide whether it is clearly visible in image 2. Also list any visible text in image 2 whose wording or spelling differs from image 1. Reply ONLY with JSON: {\"missing\":[\"short description of each requested change that is NOT clearly applied\"],\"text_issues\":[\"original text -> what image 2 shows\"]}"}],images:[orig,out],json:true});
+  const r=JSON.parse(String(chk.text||"{}").trim().replace(/^```(?:json)?/i,"").replace(/```$/,"").trim());
+  const miss=(r.missing||[]).slice(0,6),ti=(r.text_issues||[]).slice(0,6);
+  if(miss.length||ti.length){
+   const p2="Improve this design image. Keep everything else exactly as it is (layout, photos, people, logos, colours)."+(miss.length?"\nApply these changes, which are still missing, and make them clearly visible:\n"+miss.map((x,i)=>(i+1)+". "+x).join("\n"):"")+(ti.length?"\nFix the text so it matches the original exactly (original -> current):\n"+ti.join("\n"):"");
+   out=await gen(out,p2)}
+ }catch(e){console.warn("rd-check",e&&e.message)}
+ return await new Promise((res,rej)=>{const im=new Image();im.onload=()=>{const o=document.createElement("canvas");o.width=im.naturalWidth;o.height=im.naturalHeight;o.getContext("2d").drawImage(im,0,0);res(o)};im.onerror=()=>rej(new Error("bad image"));im.src=out})};
+})();
+</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Review Desk</title>
+<meta name="claude:search" content="Review Desk is an AI-assisted design review web app. You pick who you are and what kind of design it is, add a short brief, upload a JPG or PNG, tick or cross the check points it finds, then compare before and after with a swipe slider and download the design and a report. It has a hello animation in many languages, dark and light mode, a voice assistant and haptic feedback. Also known as a design critique tool.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+/* Plan: quiet editorial studio. Ink navy, a single teal for approval, orange as the pointer. Serif for headlines, clean sans for work. */
+:root{--bg:#FFFFFF;--word:#0B7F6D;--gm:100%;--surface:#FFFFFF;--surface2:#EEF1F7;--ink:#0F1A33;--muted:#58627A;--line:#E1E5EE;--teal:#0B7F6D;--teal-s:#12A08A;--orange:#E4572E;--good:#1E9E5A;--bad:#D64545;--shadow:0 1px 2px rgba(15,26,51,.05),0 14px 30px -16px rgba(15,26,51,.16);--display:'Fraunces',Georgia,'Times New Roman','Noto Serif Devanagari','Noto Serif JP',serif;--body:'Manrope',system-ui,-apple-system,'Segoe UI','Noto Sans',sans-serif;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0A0F1E;--word:#F2C879;--gm:58%;--surface:#151D35;--surface2:#1D2744;--ink:#EEF1F8;--muted:#A3AEC6;--line:#27304D;--teal:#2BC2A8;--teal-s:#2BC2A8;--orange:#FF7A55;--good:#34C47A;--bad:#FF6B6B;--shadow:0 1px 2px rgba(0,0,0,.3),0 16px 34px -16px rgba(0,0,0,.6);color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0A0F1E;--word:#F2C879;--gm:58%;--surface:#151D35;--surface2:#1D2744;--ink:#EEF1F8;--muted:#A3AEC6;--line:#27304D;--teal:#2BC2A8;--teal-s:#2BC2A8;--orange:#FF7A55;--good:#34C47A;--bad:#FF6B6B;--shadow:0 1px 2px rgba(0,0,0,.3),0 16px 34px -16px rgba(0,0,0,.6);color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{overflow-x:hidden;background:var(--bg);color:var(--ink);font-family:var(--body);font-size:16px;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .3s,color .3s}
+h1,h2,h3{font-family:var(--display);font-weight:700;margin:0;text-wrap:balance;line-height:1.15;letter-spacing:-.01em}
+button{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:3px solid var(--teal-s);outline-offset:2px;border-radius:8px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+.top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;padding:14px max(24px,env(safe-area-inset-right)) 14px max(24px,env(safe-area-inset-left));background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(12px);border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
+.brand{display:flex;align-items:center;gap:10px;margin-right:auto;background:none;border:0;padding:0}
+.brand svg{width:30px;height:30px;display:block}
+.brand b{font-family:var(--display);font-weight:700;font-size:21px;letter-spacing:-.01em}
+.ctl{display:flex;align-items:center;gap:8px}
+.ibtn{width:40px;height:40px;border-radius:12px;border:1px solid var(--line);background:var(--surface);display:grid;place-items:center;transition:transform .15s,background .2s,color .2s}
+.ibtn:hover{background:var(--surface2)}.ibtn:active{transform:scale(.92)}
+.ibtn svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.ibtn[aria-pressed="false"].toggle{opacity:.5}
+.ibtn.listening{background:var(--orange);color:#fff;border-color:var(--orange);animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--orange) 25%,transparent)}}
+.lang{height:40px;border-radius:12px;border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:0 10px;font:inherit;font-size:14px;max-width:130px}
+.prog{display:flex;gap:6px;padding:20px max(24px,env(safe-area-inset-left)) 4px;max-width:808px;margin:0 auto}
+.prog i{flex:1;height:3px;border-radius:3px;background:var(--line);overflow:hidden;position:relative}
+.prog i::after{content:"";position:absolute;inset:0;background:var(--teal-s);transform:scaleX(0);transform-origin:left;transition:transform .5s cubic-bezier(.2,.8,.2,1)}
+.prog i.on::after{transform:scaleX(1)}
+main{max-width:1160px;margin:0 auto;padding:24px max(24px,env(safe-area-inset-left)) 120px}
+.screen{animation:enter .5s cubic-bezier(.2,.8,.2,1) both}
+@keyframes enter{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+.wrap{max-width:760px;margin:0 auto;padding-top:24px}
+.kicker{font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--teal)}
+.h2{font-size:clamp(30px,4.6vw,46px);font-weight:700;letter-spacing:-.015em;margin:14px 0 12px}
+.sub{color:var(--muted);font-size:17px;margin:0 0 32px;max-width:54ch;line-height:1.55}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:50px;padding:0 26px;border-radius:12px;border:0;background:var(--ink);color:var(--bg);font-weight:700;font-size:15.5px;letter-spacing:.005em;transition:transform .15s,box-shadow .2s,opacity .2s,background .2s}
+.btn:hover{transform:translateY(-1px);box-shadow:0 10px 22px -10px rgba(15,26,51,.5)}.btn:active{transform:scale(.97)}
+.btn[disabled]{opacity:.35;cursor:not-allowed;box-shadow:none;transform:none}
+.btn.teal{background:var(--teal);color:#fff}
+.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+.btn.ghost:hover{background:var(--surface2);box-shadow:none}
+.btn svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.nav{display:flex;gap:12px;margin-top:40px;flex-wrap:wrap}
+.eyebrow{display:inline-flex;gap:8px;align-items:center;font-size:13px;font-weight:600;letter-spacing:.02em;color:var(--teal);padding:7px 14px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+.eyebrow i{width:6px;height:6px;border-radius:50%;background:var(--orange)}
+/* hello shared */
+.hl{font-family:var(--display);font-weight:700;line-height:1.05;letter-spacing:-.02em;margin:0}
+.hl .g{display:inline-block;white-space:nowrap}
+.hl .g span{display:inline-block;animation:blurin .8s cubic-bezier(.2,.8,.2,1) both}
+@keyframes blurin{from{opacity:0;filter:blur(16px);transform:translateY(.14em) scale(.96)}to{opacity:1;filter:blur(0);transform:none}}
+.hl .ty{color:var(--word)}
+.hl .g span{color:color-mix(in srgb,var(--gc) var(--gm),#fff)}
+.caret{display:inline-block;width:.055em;height:.82em;background:var(--orange);margin-left:.05em;vertical-align:-.06em;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.lead{font-size:clamp(19px,2.3vw,23px);line-height:1.4;max-width:34ch;font-weight:600;margin:0 0 12px;letter-spacing:-.005em}
+.hs{color:var(--muted);max-width:50ch;margin:0;font-size:16.5px;line-height:1.6}
+.cta{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-top:32px}
+.cta .note{font-size:14px}
+.lay{display:flex;justify-content:center;align-items:center;gap:12px;margin-top:56px;font-size:13px;color:var(--muted)}
+.seg{display:inline-flex;padding:3px;border:1px solid var(--line);border-radius:11px;background:var(--surface);gap:2px}
+.seg button{border:0;background:transparent;padding:7px 14px;border-radius:8px;font-weight:600;font-size:13px;color:var(--muted)}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+.seg button:disabled{opacity:.4;cursor:not-allowed}
+.rtools{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px}
+.btn.sm{min-height:38px;padding:6px 14px;font-size:13px}
+/* hello A */
+.hA{display:grid;gap:48px;align-items:center;padding:32px 0 8px;grid-template-columns:minmax(0,1fr)}
+.hA .hl{font-size:clamp(46px,6.6vw,88px);margin:26px 0 26px;min-height:2.05em}
+.illus svg{width:100%;height:auto;display:block;overflow:visible}
+.ln{fill:none;stroke:var(--ink);stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+.fs{fill:var(--surface)}.ft{fill:var(--teal-s)}.fo{fill:var(--orange)}.fi{fill:var(--ink)}
+.fl{animation:flt 7s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
+.fl.d2{animation-delay:-2.5s;animation-duration:8.5s}.fl.d3{animation-delay:-5s;animation-duration:6.5s}
+@keyframes flt{50%{transform:translateY(-9px)}}
+.dr{stroke-dasharray:1;stroke-dashoffset:1;animation:dr 1.6s .3s ease forwards}
+@keyframes dr{to{stroke-dashoffset:0}}
+.trust{display:flex;gap:8px 24px;flex-wrap:wrap;margin-top:40px;padding-top:22px;border-top:1px solid var(--line);font-size:13.5px;color:var(--muted)}
+.trust b{color:var(--ink)}
+/* hello B */
+.hB{display:grid;justify-items:center;text-align:center;padding:40px 0 0}
+.hB .hl{font-size:clamp(50px,9.4vw,120px);margin:26px 0 24px;min-height:2.05em}
+.hB .lead,.hB .hs{margin-inline:auto}
+.hB .cta{justify-content:center}
+.stage{margin-top:64px;width:100%;border-radius:28px;padding:clamp(14px,3vw,44px) clamp(14px,3vw,44px) 0;background:linear-gradient(165deg,#0F6F61 0%,#16213E 78%);position:relative;overflow:hidden;text-align:left}
+.stage::before{content:"";position:absolute;inset:0;background-image:radial-gradient(rgba(255,255,255,.14) 1px,transparent 1px);background-size:22px 22px;mask-image:linear-gradient(#000,transparent 80%)}
+.win{position:relative;background:var(--bg);border-radius:16px 16px 0 0;padding:clamp(14px,2.2vw,28px);box-shadow:0 -4px 40px rgba(0,0,0,.25)}
+.win .bar2{display:flex;gap:6px;margin-bottom:18px}.win .bar2 i{width:10px;height:10px;border-radius:50%;background:var(--line)}
+.mg{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+.mc{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:var(--shadow)}
+.mc small{display:block;font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
+.mc .row{display:flex;gap:12px;align-items:center}
+.mc .row .t{flex:1}.mc .row b{display:block;font-size:15.5px}.mc .row span{font-size:13.5px;color:var(--muted)}
+.mc .ck{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;flex:none;border:2px solid}
+.mc .ck svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.mc .ck.y{color:var(--good);border-color:var(--good);background:color-mix(in srgb,var(--good) 14%,transparent)}.mc .ck.n{color:var(--bad);border-color:var(--bad)}
+.mc .big{font-family:var(--display);font-size:54px;line-height:1;letter-spacing:-.02em}
+.mba{height:130px;border-radius:12px;position:relative;overflow:hidden;background:linear-gradient(120deg,#8a8fa3,#4b5066)}
+.mba i{position:absolute;inset:0;left:50%;background:linear-gradient(120deg,#f6c7a6,#2a7f77);border-left:3px solid #fff}
+.mba i::after{content:"";position:absolute;left:-19px;top:50%;margin-top:-17px;width:32px;height:32px;border-radius:50%;background:#fff;box-shadow:0 3px 10px rgba(0,0,0,.3)}
+.logos{display:flex;flex-wrap:wrap;justify-content:center;gap:10px 34px;margin-top:40px;color:var(--muted);font-weight:600;font-size:14px}
+/* cards grid */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px}
+.opt{display:flex;align-items:center;gap:14px;text-align:left;padding:16px 18px;border-radius:14px;border:1px solid var(--line);background:var(--surface);min-height:72px;transition:transform .18s,border-color .2s,box-shadow .2s,background .2s}
+.opt:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--teal-s) 50%,var(--line));box-shadow:var(--shadow)}
+.opt:active{transform:scale(.98)}
+.opt[aria-pressed="true"]{border-color:var(--teal-s);background:color-mix(in srgb,var(--teal-s) 9%,var(--surface));box-shadow:0 0 0 3px color-mix(in srgb,var(--teal-s) 20%,transparent)}
+.opt .ic{flex:none;width:42px;height:42px;border-radius:12px;display:grid;place-items:center;background:var(--surface2);color:var(--teal)}
+.opt .ic svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.opt .dot{flex:none;width:12px;height:12px;border-radius:50%}
+.opt span.t{font-weight:600;line-height:1.3;font-size:15.5px}
+.chips{display:flex;flex-wrap:wrap;gap:12px}
+.chips .opt{min-height:50px;padding:10px 18px;border-radius:999px}
+.field{position:relative}
+textarea{width:100%;min-height:170px;resize:vertical;border-radius:16px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;font-size:16.5px;padding:20px 60px 20px 20px;line-height:1.55}
+textarea:focus{outline:none;border-color:var(--teal-s);box-shadow:0 0 0 4px color-mix(in srgb,var(--teal-s) 18%,transparent)}
+.field .ibtn{position:absolute;right:12px;top:12px}
+.count{font-size:13px;color:var(--muted);margin-top:8px}
+.drop{display:grid;place-items:center;text-align:center;gap:12px;min-height:280px;border-radius:20px;border:1.5px dashed color-mix(in srgb,var(--ink) 25%,var(--line));background:var(--surface);padding:32px;transition:border-color .2s,background .2s;cursor:pointer}
+.drop.over,.drop:hover{border-color:var(--teal-s);background:color-mix(in srgb,var(--teal-s) 7%,var(--surface))}
+.drop svg{width:42px;height:42px;stroke:var(--teal);fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.up-row{display:flex;gap:18px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:14px;box-shadow:var(--shadow)}
+.up-row img{width:96px;height:96px;object-fit:cover;border-radius:12px;flex:none}
+.barwrap{flex:1;min-width:0}.barwrap>b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:8px}
+.bar{height:8px;border-radius:8px;background:var(--surface2);overflow:hidden}
+.bar b{display:block;height:100%;width:0;border-radius:8px;background:linear-gradient(90deg,var(--teal-s),#7BE0CF,var(--teal-s));background-size:200% 100%;animation:shim 1.4s linear infinite;transition:width .3s}
+@keyframes shim{to{background-position:-200% 0}}
+.okmsg{display:flex;align-items:center;gap:8px;margin-top:10px;font-weight:600;color:var(--good)}
+.okmsg svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:30;animation:draw .6s ease both}
+@keyframes draw{from{stroke-dashoffset:30}to{stroke-dashoffset:0}}
+.err{color:var(--bad);font-weight:600;margin-top:12px}
+.scanbox{display:grid;gap:28px;grid-template-columns:minmax(0,1fr);align-items:start}
+.imgwrap{position:relative;border-radius:16px;overflow:hidden;background:var(--surface2);box-shadow:var(--shadow);line-height:0;border:1px solid var(--line)}
+.imgwrap img{width:100%;height:auto;display:block}
+.scanline{position:absolute;left:0;right:0;height:70px;top:-70px;background:linear-gradient(180deg,transparent,color-mix(in srgb,var(--teal-s) 50%,transparent),transparent);border-bottom:2px solid var(--teal-s);animation:scan 2.2s ease-in-out infinite}
+@keyframes scan{to{top:100%}}
+.chk{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+.chk li{display:flex;align-items:center;gap:14px;padding:14px 16px;border-radius:14px;background:var(--surface);border:1px solid var(--line);color:var(--muted);transition:all .3s}
+.chk li i{width:22px;height:22px;border-radius:50%;border:2px solid var(--line);display:grid;place-items:center;flex:none;transition:all .3s}
+.chk li i svg{width:12px;height:12px;stroke:#fff;fill:none;stroke-width:3.4;opacity:0}
+.chk li.run{color:var(--ink);border-color:var(--teal-s)}
+.chk li.run i{border-color:var(--teal-s);border-top-color:transparent;animation:spin .8s linear infinite}
+.chk li.done{color:var(--ink)}
+.chk li.done i{background:var(--good);border-color:var(--good)}
+.chk li.done i svg{opacity:1}
+@keyframes spin{to{transform:rotate(360deg)}}
+.rv{display:grid;gap:28px;grid-template-columns:minmax(0,1fr)}
+.box{position:absolute;border:2.5px solid var(--orange);border-radius:6px;background:color-mix(in srgb,var(--orange) 12%,transparent);transition:all .25s;pointer-events:none}
+.box.yes{border-color:var(--good);background:color-mix(in srgb,var(--good) 14%,transparent)}
+.box.no{border-color:var(--bad);border-style:dashed;background:transparent;opacity:.6}
+.box.act{box-shadow:0 0 0 4px color-mix(in srgb,var(--teal-s) 45%,transparent)}
+.pin{position:absolute;transform:translate(-30%,-30%);width:30px;height:30px;border-radius:50%;border:2.5px solid #fff;background:var(--orange);color:#fff;font-weight:700;font-size:14px;display:grid;place-items:center;box-shadow:0 4px 10px rgba(0,0,0,.3);transition:transform .2s,background .2s;line-height:1}
+.pin:hover{transform:translate(-30%,-30%) scale(1.15)}
+.pin.yes{background:var(--good)}.pin.no{background:var(--bad)}
+.cards{display:grid;gap:14px}
+.cp{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:start;padding:18px;border-radius:16px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow);transition:border-color .25s,transform .25s,background .25s}
+.cp.act{border-color:var(--teal-s)}
+.cp.yes{border-color:var(--good);background:color-mix(in srgb,var(--good) 7%,var(--surface))}
+.cp.no{border-color:var(--bad);background:color-mix(in srgb,var(--bad) 5%,var(--surface));opacity:.78}
+.cp.bump{animation:bump .45s cubic-bezier(.2,1.5,.4,1)}
+.cp.shake{animation:shake .4s}
+@keyframes bump{40%{transform:scale(1.025)}}
+@keyframes shake{25%{transform:translateX(-6px)}60%{transform:translateX(5px)}}
+.num{width:30px;height:30px;border-radius:50%;background:var(--orange);color:#fff;font-weight:700;display:grid;place-items:center;font-size:14px;margin-top:2px}
+.cp.yes .num{background:var(--good)}.cp.no .num{background:var(--bad)}
+.cp h3{font-family:var(--body);font-size:16.5px;font-weight:700;line-height:1.3;letter-spacing:-.005em}
+.cp p{margin:6px 0 0;color:var(--muted);font-size:14.5px;line-height:1.5}
+.sev{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;padding:3px 9px;border-radius:999px;margin-bottom:8px;background:var(--surface2);color:var(--muted)}
+.sev.high{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
+.sev.medium{background:color-mix(in srgb,var(--orange) 16%,transparent);color:var(--orange)}
+.more{background:none;border:0;padding:8px 0 0;color:var(--teal);font-weight:700;font-size:14px;display:inline-flex;gap:4px;align-items:center}
+.det{display:grid;grid-template-rows:0fr;transition:grid-template-rows .35s}
+.det.open{grid-template-rows:1fr}
+.det>div{overflow:hidden}
+.det .in{padding-top:12px;font-size:14.5px;line-height:1.55;display:grid;gap:12px}
+.det .in b{display:block;font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--teal);margin-bottom:2px}
+.act2{display:flex;flex-direction:column;gap:10px}
+.dec{width:46px;height:46px;border-radius:50%;border:2px solid;display:grid;place-items:center;background:transparent;transition:transform .2s cubic-bezier(.2,1.6,.4,1),background .2s,color .2s}
+.dec svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.dec.y{border-color:var(--good);color:var(--good)}.dec.n{border-color:var(--bad);color:var(--bad)}
+.dec:hover{transform:scale(1.08)}.dec:active{transform:scale(.88)}
+.dec.y[aria-pressed="true"]{background:var(--good);color:#fff;transform:scale(1.08)}
+.dec.n[aria-pressed="true"]{background:var(--bad);color:#fff;transform:scale(1.08)}
+.sticky{position:sticky;bottom:12px;z-index:10;display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:14px 16px;margin-top:24px;border-radius:16px;background:color-mix(in srgb,var(--surface) 94%,transparent);backdrop-filter:blur(12px);border:1px solid var(--line);box-shadow:0 12px 40px -10px rgba(15,26,51,.25)}
+.sticky .st{flex:1;min-width:150px;font-weight:600;font-size:14.5px}
+.tip{display:flex;gap:12px;align-items:flex-start;padding:14px 16px;border-radius:14px;background:color-mix(in srgb,var(--teal-s) 9%,var(--surface));border:1px solid color-mix(in srgb,var(--teal-s) 22%,var(--line));font-size:14.5px;line-height:1.5;margin:16px 0 24px}
+.note{font-size:13.5px;color:var(--muted);line-height:1.5}
+.applybox{max-width:560px;margin:56px auto;text-align:center;display:grid;gap:22px}
+.applybox .bar{height:10px}
+.steps{display:grid;gap:8px;color:var(--muted);font-size:15px}
+.steps div{opacity:.4;transition:opacity .3s}.steps div.on{opacity:1;color:var(--ink);font-weight:600}
+.cmp{position:relative;border-radius:16px;overflow:hidden;box-shadow:var(--shadow);background:var(--surface2);touch-action:pan-y;user-select:none;-webkit-user-select:none;line-height:0;--p:50%;border:1px solid var(--line)}
+.cmp img{display:block;width:100%;height:auto;pointer-events:none}
+.cmp .aft{position:absolute;inset:0;clip-path:inset(0 0 0 var(--p))}
+.cmp .aft img{height:100%;object-fit:fill}
+.cmp .hd{position:absolute;top:0;bottom:0;left:var(--p);width:3px;margin-left:-1.5px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.25)}
+.cmp .hd::after{content:"";position:absolute;top:50%;left:50%;width:46px;height:46px;margin:-23px;border-radius:50%;background:#fff;box-shadow:0 4px 14px rgba(0,0,0,.35);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2316213E' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l-6 6 6 6M15 6l6 6-6 6'/%3E%3C/svg%3E");background-size:26px;background-position:center;background-repeat:no-repeat}
+.cmp .tag{position:absolute;top:14px;padding:6px 12px;border-radius:999px;background:rgba(15,26,51,.8);color:#fff;font-size:13px;font-weight:700;line-height:1.3}
+.cmp .tag.l{left:14px}.cmp .tag.r{right:14px;background:var(--teal)}
+.cmp input[type=range]{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:ew-resize;margin:0}
+.great{text-align:center;margin:16px 0 36px}
+.great h2{font-size:clamp(30px,5vw,48px)}
+.dlgrid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));margin:18px 0 32px}
+.dl{display:flex;align-items:center;gap:14px;text-align:left;padding:18px;border-radius:16px;border:1px solid var(--line);background:var(--surface);box-shadow:var(--shadow);position:relative;transition:transform .2s}
+.dl:hover{transform:translateY(-2px)}.dl:active{transform:scale(.97)}
+.dl.best{border-color:var(--teal-s);background:color-mix(in srgb,var(--teal-s) 8%,var(--surface))}
+.dl b{display:block;font-size:20px;font-family:var(--display);font-weight:700}
+.dl small{color:var(--muted)}
+.dl svg{width:26px;height:26px;stroke:var(--teal);fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.badge{position:absolute;top:-10px;right:14px;background:var(--orange);color:#fff;font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px;letter-spacing:.04em}
+.report{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:22px;border-radius:16px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow)}
+.report>div{flex:1;min-width:200px}
+.toast{position:fixed;left:50%;bottom:max(96px,env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:var(--ink);color:var(--bg);padding:12px 18px;border-radius:12px;font-weight:600;font-size:14.5px;opacity:0;transition:all .3s;z-index:60;pointer-events:none;max-width:90vw;text-align:center}
+.toast.show{opacity:1;transform:translateX(-50%)}
+canvas#conf{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:50}
+.fab{position:fixed;right:max(16px,env(safe-area-inset-right));bottom:max(16px,env(safe-area-inset-bottom));z-index:40;height:54px;padding:0 22px 0 18px;border-radius:999px;border:0;background:var(--ink);color:var(--bg);font-weight:700;display:flex;align-items:center;gap:10px;box-shadow:0 14px 30px -8px rgba(15,26,51,.5);transition:transform .2s}
+.fab:active{transform:scale(.94)}
+.fab svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.panel{position:fixed;right:max(12px,env(safe-area-inset-right));bottom:max(82px,env(safe-area-inset-bottom));z-index:45;width:min(400px,calc(100vw - 24px));max-height:min(560px,calc(100dvh - 110px));display:none;flex-direction:column;border-radius:20px;background:var(--surface);border:1px solid var(--line);box-shadow:0 24px 60px rgba(0,0,0,.28);overflow:hidden}
+.panel.open{display:flex;animation:enter .3s both}
+.panel header{display:flex;align-items:center;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}
+.panel header b{margin-right:auto;font-family:var(--display);font-weight:700;font-size:18px}
+.msgs{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px;min-height:140px}
+.m{padding:11px 14px;border-radius:16px;max-width:88%;font-size:14.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.m.u{align-self:flex-end;background:var(--ink);color:var(--bg);border-bottom-right-radius:4px}
+.m.a{align-self:flex-start;background:var(--surface2);border-bottom-left-radius:4px}
+.qs{display:flex;flex-wrap:wrap;gap:8px;padding:0 16px 12px}
+.qs button{border:1px solid var(--line);background:var(--bg);border-radius:999px;padding:7px 12px;font-size:13px;font-weight:600}
+.ask{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}
+.ask input{flex:1;min-width:0;height:44px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;font-size:16px;padding:0 14px}
+@media (min-width:900px){
+ .scanbox{grid-template-columns:1.2fr 1fr}
+ .rv{grid-template-columns:1.1fr 1fr;align-items:start}
+ .rv .imgcol{position:sticky;top:88px}
+ .hA{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:64px}
+ .mg{grid-template-columns:1.25fr 1fr 1fr}
+}
+@media (max-width:520px){.lang{max-width:92px}.brand b{display:none}.fab span{display:none}.fab{padding:0 18px}.top{gap:8px}.ctl{gap:6px}.ibtn{width:38px;height:38px}main{padding-top:8px}.cp{padding:14px;gap:12px}}
+</style>
+
+<header class="top">
+  <button class="brand" id="home" aria-label="Review Desk home"></button>
+  <div class="ctl">
+    <select class="lang" id="lang" aria-label="Language">
+      <option value="en">English</option><option value="hi">हिन्दी</option><option value="es">Español</option><option value="fr">Français</option><option value="ja">日本語</option>
+    </select>
+    <button class="ibtn toggle" id="hap" aria-pressed="true" aria-label="Haptics and sound"></button>
+    <button class="ibtn" id="theme" aria-label="Switch light and dark mode"></button>
+  </div>
+</header>
+<div class="prog" id="prog" aria-hidden="true"></div>
+<main id="app"></main>
+<button class="fab" id="fab"></button>
+<section class="panel" id="panel" aria-label="Desk assistant">
+  <header><b id="pt"></b>
+    <button class="ibtn toggle" id="spk" aria-pressed="false"></button>
+    <button class="ibtn" id="pclose" aria-label="Close"></button></header>
+  <div class="msgs" id="msgs" aria-live="polite"></div>
+  <div class="qs" id="qs"></div>
+  <form class="ask" id="askf"><input id="askin" autocomplete="off"><button class="ibtn mic" type="button" id="askmic"></button><button class="btn teal" id="asksend" style="min-height:44px;padding:0 16px"></button></form>
+</section>
+<div class="toast" id="toast" role="status"></div>
+<canvas id="conf" aria-hidden="true"></canvas>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+(function(){
+"use strict";
+/* ---------- icons ---------- */
+const P={
+ student:'<path d="M22 10 12 5 2 10l10 5 10-5z"/><path d="M6 12v5c3 2 9 2 12 0v-5"/>',
+ junior:'<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/>',
+ senior:'<path d="M12 2l3 6.5 7 .8-5.2 4.8 1.5 7L12 17.8 5.7 21l1.5-7L2 9.3l7-.8z"/>',
+ free:'<rect x="3" y="5" width="18" height="11" rx="2"/><path d="M2 20h20"/>',
+ owner:'<path d="M3 9l1-5h16l1 5"/><path d="M4 9v11h16V9"/><path d="M9 20v-6h6v6"/>',
+ market:'<path d="M3 11v3l12 5V6L3 11z"/><path d="M18 9a4 4 0 010 6"/>',
+ dev:'<path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/><path d="M14 4l-4 16"/>',
+ edu:'<path d="M4 5a2 2 0 012-2h13v16H6a2 2 0 00-2 2z"/><path d="M4 19V5"/>',
+ sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+ moon:'<path d="M21 13A9 9 0 1111 3a7 7 0 0010 10z"/>',
+ mic:'<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v4"/>',
+ spk:'<path d="M11 5L6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 010 7M18.5 5.5a9 9 0 010 13"/>',
+ hap:'<rect x="8" y="3" width="8" height="18" rx="2"/><path d="M4 8v8M20 8v8M1.5 10.5v3M22.5 10.5v3"/>',
+ check:'<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+ x:'<path d="M6 6l12 12M18 6L6 18"/>',
+ up:'<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 002 2h12a2 2 0 002-2v-3"/>',
+ dl:'<path d="M12 4v12M7 11l5 5 5-5"/><path d="M4 18v1a2 2 0 002 2h12a2 2 0 002-2v-1"/>',
+ spark:'<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 17l.8 2.2L22 20l-2.2.8L19 23l-.8-2.2L16 20l2.2-.8z"/>',
+ arrow:'<path d="M5 12h14M13 6l6 6-6 6"/>',
+ back:'<path d="M19 12H5M11 6l-6 6 6 6"/>',
+ chev:'<path d="M6 9l6 6 6-6"/>',
+ file:'<path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
+ img:'<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
+ chat:'<path d="M21 12a8 8 0 01-11.5 7.2L3 21l1.8-6A8 8 0 1121 12z"/>'
+};
+const ic=(n)=>'<svg viewBox="0 0 24 24" aria-hidden="true">'+P[n]+'</svg>';
+const LOGO='<svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="11" fill="#16213E"/><rect x="8" y="9" width="24" height="18" rx="4" fill="none" stroke="#fff" stroke-width="2.4"/><circle cx="25" cy="25" r="7.5" fill="#12A08A"/><path d="M21.8 25l2.2 2.2 4-4.4" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 33.5h13" stroke="#E4572E" stroke-width="2.8" stroke-linecap="round"/></svg>';
+const esc=(s)=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+/* ---------- text ---------- */
+const T={
+en:{hq:"What are you improving or creating today?",hs:"Get a principled design review in a few taps. Add your design, tick the fixes you like, and watch it get better.",start:"Start a review",back:"Back",next:"Continue",
+aud:["designers","creators","makers","founders","students"],
+who_t:"Who is reviewing today?",who_s:"This tunes the tips and how much detail you get.",
+roles:{student:"Design student",junior:"Junior designer",senior:"Senior designer or art director",free:"Freelancer",owner:"Business owner or founder",market:"Marketer or social media manager",dev:"Developer or product builder",edu:"Educator or reviewer"},
+type_t:"What is the design about?",type_s:"Pick the closest match. You can only choose one.",
+types:{social:"Instagram or social post",story:"Story or reel cover",poster:"Poster or flyer",logo:"Logo or brand identity",editorial:"Editorial or magazine page",web:"Website or landing page",app:"App screen or UI",slide:"Presentation slide",pack:"Packaging or label",ad:"Banner or ad",thumb:"Thumbnail or cover",card:"Business card or stationery",info:"Infographic or chart",abstract:"Abstract or art piece",other:"Something else"},
+brief_t:"Tell me about it in a line or two",brief_s:"Who is it for, and what should people do or feel? A short brief is enough.",brief_ph:"Example: Poster for a college music night. Students should notice the date and scan the QR code.",chars:"{n} characters",
+up_t:"Upload your design",up_s:"JPG or PNG, up to 15 MB.",drop:"Drop an image here or tap to choose",uploaded:"Uploaded",up_ok:"Yes, uploaded. Ready to review.",replace:"Replace",review_btn:"Review my design",bad_type:"Please choose a JPG or PNG file.",too_big:"That file is over 15 MB. Try a smaller export.",bad_img:"That image could not be opened. Try another file.",
+scan_t:"Reviewing your design",scan_s:"Checking it against typography, colour, contrast, hierarchy and your brief.",
+checks:["Contrast and readability","Typography","Colour and palette","First impression","Hierarchy and attention","Cognitive load","Fit with your brief"],
+rev_t:"Check points",rev_s:"Tick what you agree with. Cross what you want left alone.",more:"Read more",less:"Show less",why:"Why this matters",chg:"Suggested change",src:"Based on",accept_all:"Tick all",apply_n:"Apply {n} changes",pick_one:"Tick at least one check point",st:"{y} ticked, {n} crossed, {o} to decide",sev:{high:"High",medium:"Medium",low:"Low"},
+local:"Smart-check mode: Claude is not available in this view, so built-in checks were used.",
+app_t:"Applying your changes",app_steps:["Reading your choices","Adjusting tone, contrast and focus","Keeping text and logos untouched","Finishing the render"],
+res_t:"Your design looks great now",res_s:"Swipe to compare before and after.",before:"Before",after:"After",note:"Only tonal changes were made. Text, logos, layout and data are exactly as you made them.",nochg:"No pixel changes were needed for the points you ticked. They are written into the report as notes.",
+dl_t:"Download your design",best:"Most used for this",rep_t:"Design report",rep_s:"Every check point, the reasoning, and what changed.",dl_rep:"Download report (PDF)",again:"Review another design",
+sav_ok:"Saved. Check your downloads.",sav_no:"Download cancelled.",sav_na:"Downloads are not available in this view. Open the artifact in a browser or on a computer.",busy:"Preparing your file…",
+ask:"Ask Desk",ask_ph:"Ask about this design or a principle",send:"Send",hello_a:"Hi, I am Desk. Ask me about design principles or what to do next.",think:"Thinking…",ask_err:"I could not answer just now. Try again in a moment.",speak:"Read answers aloud",mic:"Speak",
+theme:"Switch light and dark mode",hap:"Haptics and sound",
+rpt:{title:"Design report",meta:"Persona",type:"Design type",brief:"Brief",date:"Date",sum:"Summary",applied:"Applied",left:"Left as is",open:"Not decided",change:"Change",page:"Page"}},
+hi:{hq:"आज आप क्या बना रहे हैं या सुधार रहे हैं?",hs:"कुछ ही टैप में डिज़ाइन की सिद्धांतों पर आधारित समीक्षा पाएँ। अपना डिज़ाइन जोड़ें, पसंद के सुधार टिक करें और उसे बेहतर होते देखें।",start:"समीक्षा शुरू करें",back:"वापस",next:"आगे बढ़ें",
+aud:["डिज़ाइनर","क्रिएटर","मेकर","फाउंडर","छात्र"],
+who_t:"आज समीक्षा कौन कर रहा है?",who_s:"इससे सुझाव और जानकारी का स्तर आपके हिसाब से बनता है।",
+roles:{student:"डिज़ाइन छात्र",junior:"जूनियर डिज़ाइनर",senior:"सीनियर डिज़ाइनर या आर्ट डायरेक्टर",free:"फ्रीलांसर",owner:"बिज़नेस ओनर या फाउंडर",market:"मार्केटर या सोशल मीडिया मैनेजर",dev:"डेवलपर या प्रोडक्ट बिल्डर",edu:"शिक्षक या समीक्षक"},
+type_t:"यह डिज़ाइन किस बारे में है?",type_s:"सबसे करीबी विकल्प चुनें।",
+types:{social:"इंस्टाग्राम या सोशल पोस्ट",story:"स्टोरी या रील कवर",poster:"पोस्टर या फ्लायर",logo:"लोगो या ब्रांड पहचान",editorial:"एडिटोरियल या मैगज़ीन पेज",web:"वेबसाइट या लैंडिंग पेज",app:"ऐप स्क्रीन या UI",slide:"प्रेज़ेंटेशन स्लाइड",pack:"पैकेजिंग या लेबल",ad:"बैनर या विज्ञापन",thumb:"थंबनेल या कवर",card:"बिज़नेस कार्ड या स्टेशनरी",info:"इन्फोग्राफिक या चार्ट",abstract:"एब्सट्रैक्ट या कला",other:"कुछ और"},
+brief_t:"एक-दो लाइन में बताइए",brief_s:"यह किसके लिए है, और लोगों को क्या करना या महसूस करना चाहिए? छोटा ब्रीफ काफ़ी है।",brief_ph:"उदाहरण: कॉलेज म्यूज़िक नाइट का पोस्टर। छात्रों को तारीख़ दिखे और वे QR कोड स्कैन करें।",chars:"{n} अक्षर",
+up_t:"अपना डिज़ाइन अपलोड करें",up_s:"JPG या PNG, 15 MB तक।",drop:"यहाँ इमेज छोड़ें या चुनने के लिए टैप करें",uploaded:"अपलोड हो गया",up_ok:"हाँ, अपलोड हो गया। समीक्षा के लिए तैयार।",replace:"बदलें",review_btn:"मेरे डिज़ाइन की समीक्षा करें",bad_type:"कृपया JPG या PNG फ़ाइल चुनें।",too_big:"फ़ाइल 15 MB से बड़ी है। छोटा एक्सपोर्ट आज़माएँ।",bad_img:"यह इमेज खुल नहीं सकी। दूसरी फ़ाइल आज़माएँ।",
+scan_t:"आपके डिज़ाइन की समीक्षा हो रही है",scan_s:"टाइपोग्राफ़ी, रंग, कॉन्ट्रास्ट, हायरार्की और आपके ब्रीफ़ से मिलान।",
+checks:["कॉन्ट्रास्ट और पठनीयता","टाइपोग्राफ़ी","रंग और पैलेट","पहली छाप","हायरार्की और ध्यान","संज्ञानात्मक भार","ब्रीफ़ से मेल"],
+rev_t:"चेक पॉइंट",rev_s:"जो सही लगे उसे टिक करें। जिसे छोड़ना है उस पर क्रॉस लगाएँ।",more:"और पढ़ें",less:"कम दिखाएँ",why:"यह क्यों ज़रूरी है",chg:"सुझाया गया बदलाव",src:"आधार",accept_all:"सब टिक करें",apply_n:"{n} बदलाव लागू करें",pick_one:"कम से कम एक चेक पॉइंट टिक करें",st:"{y} टिक, {n} क्रॉस, {o} बाकी",sev:{high:"ऊँचा",medium:"मध्यम",low:"कम"},
+local:"स्मार्ट-चेक मोड: इस व्यू में Claude उपलब्ध नहीं है, इसलिए बिल्ट-इन जाँच इस्तेमाल हुई।",
+app_t:"आपके बदलाव लागू हो रहे हैं",app_steps:["आपके चुनाव पढ़ रहे हैं","टोन, कॉन्ट्रास्ट और फ़ोकस ठीक कर रहे हैं","टेक्स्ट और लोगो को नहीं छू रहे","रेंडर पूरा हो रहा है"],
+res_t:"आपका डिज़ाइन अब शानदार दिखता है",res_s:"पहले और बाद की तुलना के लिए स्वाइप करें।",before:"पहले",after:"बाद",note:"सिर्फ़ टोन में बदलाव हुए हैं। टेक्स्ट, लोगो, लेआउट और डेटा बिल्कुल वैसे ही हैं।",nochg:"आपके टिक किए बिंदुओं के लिए पिक्सेल बदलाव ज़रूरी नहीं था। वे रिपोर्ट में नोट के रूप में हैं।",
+dl_t:"अपना डिज़ाइन डाउनलोड करें",best:"इसके लिए सबसे ज़्यादा उपयोग",rep_t:"डिज़ाइन रिपोर्ट",rep_s:"हर चेक पॉइंट, उसका कारण और क्या बदला।",dl_rep:"रिपोर्ट डाउनलोड करें (PDF)",again:"दूसरा डिज़ाइन जाँचें",
+sav_ok:"सेव हो गया। डाउनलोड देखें।",sav_no:"डाउनलोड रद्द हुआ।",sav_na:"इस व्यू में डाउनलोड उपलब्ध नहीं है। आर्टिफ़ैक्ट को ब्राउज़र या कंप्यूटर पर खोलें।",busy:"फ़ाइल तैयार हो रही है…",
+ask:"Desk से पूछें",ask_ph:"इस डिज़ाइन या किसी सिद्धांत के बारे में पूछें",send:"भेजें",hello_a:"नमस्ते, मैं Desk हूँ। डिज़ाइन सिद्धांतों या अगले कदम के बारे में पूछिए।",think:"सोच रहा हूँ…",ask_err:"अभी जवाब नहीं दे सका। थोड़ी देर में फिर कोशिश करें।",speak:"जवाब बोलकर सुनाएँ",mic:"बोलें",
+theme:"लाइट और डार्क मोड बदलें",hap:"हैप्टिक और आवाज़",
+rpt:{title:"डिज़ाइन रिपोर्ट",meta:"प्रोफ़ाइल",type:"डिज़ाइन का प्रकार",brief:"ब्रीफ़",date:"तारीख़",sum:"सारांश",applied:"लागू",left:"जैसा था वैसा",open:"तय नहीं",change:"बदलाव",page:"पेज"}},
+es:{hq:"¿Qué vas a mejorar o crear hoy?",hs:"Recibe una revisión de diseño basada en principios en pocos toques. Sube tu diseño, marca los cambios que te gusten y míralo mejorar.",start:"Empezar revisión",back:"Atrás",next:"Continuar",
+aud:["diseñadores","creadores","makers","fundadores","estudiantes"],
+who_t:"¿Quién revisa hoy?",who_s:"Esto ajusta los consejos y el nivel de detalle.",
+roles:{student:"Estudiante de diseño",junior:"Diseñador junior",senior:"Diseñador senior o director de arte",free:"Freelance",owner:"Dueño de negocio o fundador",market:"Marketing o redes sociales",dev:"Desarrollador o creador de producto",edu:"Docente o revisor"},
+type_t:"¿De qué trata el diseño?",type_s:"Elige la opción más cercana.",
+types:{social:"Publicación de Instagram o redes",story:"Historia o portada de reel",poster:"Cartel o flyer",logo:"Logotipo o identidad de marca",editorial:"Página editorial o de revista",web:"Sitio web o landing page",app:"Pantalla de app o UI",slide:"Diapositiva",pack:"Empaque o etiqueta",ad:"Banner o anuncio",thumb:"Miniatura o portada",card:"Tarjeta o papelería",info:"Infografía o gráfico",abstract:"Arte abstracto",other:"Otra cosa"},
+brief_t:"Cuéntame en una o dos líneas",brief_s:"¿Para quién es y qué deben hacer o sentir las personas? Un brief corto basta.",brief_ph:"Ejemplo: cartel para una noche de música universitaria. Deben ver la fecha y escanear el QR.",chars:"{n} caracteres",
+up_t:"Sube tu diseño",up_s:"JPG o PNG, hasta 15 MB.",drop:"Suelta una imagen aquí o toca para elegir",uploaded:"Subido",up_ok:"Sí, subido. Listo para revisar.",replace:"Cambiar",review_btn:"Revisar mi diseño",bad_type:"Elige un archivo JPG o PNG.",too_big:"El archivo supera 15 MB. Prueba una exportación menor.",bad_img:"No se pudo abrir la imagen. Prueba con otra.",
+scan_t:"Revisando tu diseño",scan_s:"Comparándolo con tipografía, color, contraste, jerarquía y tu brief.",
+checks:["Contraste y legibilidad","Tipografía","Color y paleta","Primera impresión","Jerarquía y atención","Carga cognitiva","Ajuste al brief"],
+rev_t:"Puntos de control",rev_s:"Marca lo que aceptas. Tacha lo que quieres dejar igual.",more:"Leer más",less:"Mostrar menos",why:"Por qué importa",chg:"Cambio sugerido",src:"Basado en",accept_all:"Marcar todo",apply_n:"Aplicar {n} cambios",pick_one:"Marca al menos un punto",st:"{y} marcados, {n} tachados, {o} por decidir",sev:{high:"Alta",medium:"Media",low:"Baja"},
+local:"Modo de revisión integrado: Claude no está disponible en esta vista.",
+app_t:"Aplicando tus cambios",app_steps:["Leyendo tus elecciones","Ajustando tono, contraste y foco","Sin tocar textos ni logotipos","Terminando el render"],
+res_t:"Tu diseño se ve genial",res_s:"Desliza para comparar antes y después.",before:"Antes",after:"Después",note:"Solo se hicieron cambios de tono. Textos, logotipos, composición y datos quedan exactamente igual.",nochg:"Los puntos marcados no necesitaban cambios de píxeles. Quedan como notas en el informe.",
+dl_t:"Descarga tu diseño",best:"Más usado para esto",rep_t:"Informe de diseño",rep_s:"Cada punto, su razonamiento y qué cambió.",dl_rep:"Descargar informe (PDF)",again:"Revisar otro diseño",
+sav_ok:"Guardado. Revisa tus descargas.",sav_no:"Descarga cancelada.",sav_na:"Las descargas no están disponibles en esta vista. Abre el artefacto en un navegador.",busy:"Preparando tu archivo…",
+ask:"Pregunta a Desk",ask_ph:"Pregunta sobre este diseño o un principio",send:"Enviar",hello_a:"Hola, soy Desk. Pregúntame por principios de diseño o qué hacer ahora.",think:"Pensando…",ask_err:"No pude responder ahora. Inténtalo de nuevo.",speak:"Leer respuestas en voz alta",mic:"Hablar",
+theme:"Cambiar modo claro u oscuro",hap:"Háptica y sonido",
+rpt:{title:"Informe de diseño",meta:"Perfil",type:"Tipo de diseño",brief:"Brief",date:"Fecha",sum:"Resumen",applied:"Aplicado",left:"Se dejó igual",open:"Sin decidir",change:"Cambio",page:"Página"}},
+fr:{hq:"Que créez-vous ou améliorez-vous aujourd'hui ?",hs:"Obtenez une revue de design fondée sur des principes en quelques touches. Ajoutez votre visuel, cochez les corrections qui vous plaisent et regardez-le progresser.",start:"Lancer une revue",back:"Retour",next:"Continuer",
+aud:["designers","créateurs","makers","fondateurs","étudiants"],
+who_t:"Qui fait la revue aujourd'hui ?",who_s:"Cela adapte les conseils et le niveau de détail.",
+roles:{student:"Étudiant en design",junior:"Designer junior",senior:"Designer senior ou directeur artistique",free:"Freelance",owner:"Chef d'entreprise ou fondateur",market:"Marketing ou réseaux sociaux",dev:"Développeur ou créateur de produit",edu:"Enseignant ou relecteur"},
+type_t:"De quoi parle le design ?",type_s:"Choisissez la catégorie la plus proche.",
+types:{social:"Post Instagram ou réseaux",story:"Story ou couverture de reel",poster:"Affiche ou flyer",logo:"Logo ou identité de marque",editorial:"Page éditoriale ou magazine",web:"Site web ou landing page",app:"Écran d'app ou UI",slide:"Diapositive",pack:"Emballage ou étiquette",ad:"Bannière ou publicité",thumb:"Miniature ou couverture",card:"Carte de visite ou papeterie",info:"Infographie ou graphique",abstract:"Art abstrait",other:"Autre chose"},
+brief_t:"Décrivez-le en une ou deux lignes",brief_s:"Pour qui est-il, et que doivent faire ou ressentir les gens ? Un court brief suffit.",brief_ph:"Exemple : affiche d'une soirée musicale étudiante. On doit voir la date et scanner le QR code.",chars:"{n} caractères",
+up_t:"Importez votre design",up_s:"JPG ou PNG, jusqu'à 15 Mo.",drop:"Déposez une image ici ou touchez pour choisir",uploaded:"Importé",up_ok:"Oui, importé. Prêt pour la revue.",replace:"Remplacer",review_btn:"Analyser mon design",bad_type:"Choisissez un fichier JPG ou PNG.",too_big:"Ce fichier dépasse 15 Mo. Essayez un export plus léger.",bad_img:"Impossible d'ouvrir cette image. Essayez un autre fichier.",
+scan_t:"Analyse de votre design",scan_s:"Vérification de la typographie, des couleurs, du contraste, de la hiérarchie et du brief.",
+checks:["Contraste et lisibilité","Typographie","Couleur et palette","Première impression","Hiérarchie et attention","Charge cognitive","Adéquation au brief"],
+rev_t:"Points de contrôle",rev_s:"Cochez ce que vous acceptez. Barrez ce que vous voulez garder tel quel.",more:"Lire la suite",less:"Réduire",why:"Pourquoi c'est important",chg:"Changement proposé",src:"D'après",accept_all:"Tout cocher",apply_n:"Appliquer {n} changements",pick_one:"Cochez au moins un point",st:"{y} cochés, {n} barrés, {o} à décider",sev:{high:"Élevée",medium:"Moyenne",low:"Faible"},
+local:"Mode de contrôle intégré : Claude n'est pas disponible dans cette vue.",
+app_t:"Application de vos changements",app_steps:["Lecture de vos choix","Réglage du ton, du contraste et de la mise au point","Textes et logos intacts","Finalisation du rendu"],
+res_t:"Votre design est superbe",res_s:"Faites glisser pour comparer avant et après.",before:"Avant",after:"Après",note:"Seuls des réglages de tonalité ont été faits. Textes, logos, mise en page et données restent identiques.",nochg:"Les points cochés n'exigeaient aucun changement de pixels. Ils figurent comme notes dans le rapport.",
+dl_t:"Téléchargez votre design",best:"Le plus utilisé ici",rep_t:"Rapport de design",rep_s:"Chaque point, son raisonnement et ce qui a changé.",dl_rep:"Télécharger le rapport (PDF)",again:"Analyser un autre design",
+sav_ok:"Enregistré. Vérifiez vos téléchargements.",sav_no:"Téléchargement annulé.",sav_na:"Les téléchargements ne sont pas disponibles dans cette vue. Ouvrez l'artefact dans un navigateur.",busy:"Préparation du fichier…",
+ask:"Demander à Desk",ask_ph:"Posez une question sur ce design ou un principe",send:"Envoyer",hello_a:"Bonjour, je suis Desk. Posez-moi vos questions sur les principes de design.",think:"Je réfléchis…",ask_err:"Je n'ai pas pu répondre. Réessayez dans un instant.",speak:"Lire les réponses à voix haute",mic:"Parler",
+theme:"Basculer clair et sombre",hap:"Haptique et son",
+rpt:{title:"Rapport de design",meta:"Profil",type:"Type de design",brief:"Brief",date:"Date",sum:"Résumé",applied:"Appliqué",left:"Laissé tel quel",open:"Non décidé",change:"Changement",page:"Page"}},
+ja:{hq:"今日は何をつくりますか、それとも改善しますか？",hs:"数回のタップで、原則に基づくデザインレビューを。デザインを追加し、気に入った修正にチェックを入れて、良くなる様子を見ましょう。",start:"レビューを始める",back:"戻る",next:"次へ",
+aud:["デザイナー","クリエイター","メイカー","創業者","学生"],
+who_t:"今日は誰がレビューしますか？",who_s:"ヒントや説明の詳しさを合わせます。",
+roles:{student:"デザイン学生",junior:"ジュニアデザイナー",senior:"シニアデザイナー／アートディレクター",free:"フリーランス",owner:"事業主・創業者",market:"マーケター／SNS担当",dev:"開発者・プロダクトビルダー",edu:"教育者・レビュアー"},
+type_t:"どんなデザインですか？",type_s:"いちばん近いものを選んでください。",
+types:{social:"Instagramなどの投稿",story:"ストーリー／リールのカバー",poster:"ポスター・チラシ",logo:"ロゴ・ブランドIDアイデンティティ",editorial:"雑誌・エディトリアル",web:"ウェブサイト・LP",app:"アプリ画面・UI",slide:"プレゼンのスライド",pack:"パッケージ・ラベル",ad:"バナー・広告",thumb:"サムネイル・カバー",card:"名刺・ステーショナリー",info:"インフォグラフィック",abstract:"抽象・アート作品",other:"その他"},
+brief_t:"一、二行で教えてください",brief_s:"誰向けで、見た人に何をしてほしいか、どう感じてほしいか。短いブリーフで十分です。",brief_ph:"例：大学の音楽ナイトのポスター。日付に気づいてQRコードを読み取ってほしい。",chars:"{n} 文字",
+up_t:"デザインをアップロード",up_s:"JPGまたはPNG、15 MBまで。",drop:"ここに画像をドロップ、またはタップして選択",uploaded:"アップロード済み",up_ok:"はい、アップロードしました。レビューできます。",replace:"差し替え",review_btn:"デザインをレビュー",bad_type:"JPGまたはPNGを選んでください。",too_big:"15 MBを超えています。小さい書き出しをお試しください。",bad_img:"画像を開けませんでした。別のファイルをお試しください。",
+scan_t:"デザインをレビュー中",scan_s:"タイポグラフィ、色、コントラスト、ヒエラルキー、ブリーフと照合しています。",
+checks:["コントラストと可読性","タイポグラフィ","色とパレット","第一印象","ヒエラルキーと注意","認知負荷","ブリーフとの適合"],
+rev_t:"チェックポイント",rev_s:"納得できるものにチェック、そのままにしたいものに×を。",more:"詳しく見る",less:"閉じる",why:"なぜ重要か",chg:"提案する変更",src:"根拠",accept_all:"すべてチェック",apply_n:"{n}件の変更を適用",pick_one:"1件以上チェックしてください",st:"チェック{y}件、×{n}件、未決定{o}件",sev:{high:"高",medium:"中",low:"低"},
+local:"内蔵チェックモード：このビューではClaudeを使えません。",
+app_t:"変更を適用中",app_steps:["選択内容を読み込み中","トーン、コントラスト、フォーカスを調整中","文字とロゴはそのまま","レンダリングを仕上げ中"],
+res_t:"デザインが素敵になりました",res_s:"スワイプしてビフォーとアフターを比べましょう。",before:"ビフォー",after:"アフター",note:"変更は色調のみです。文字、ロゴ、レイアウト、データはそのままです。",nochg:"チェックした項目にピクセルの変更は不要でした。レポートにメモとして記録されます。",
+dl_t:"デザインをダウンロード",best:"この用途で最多",rep_t:"デザインレポート",rep_s:"すべてのチェックポイント、理由、変更点。",dl_rep:"レポートをダウンロード (PDF)",again:"別のデザインをレビュー",
+sav_ok:"保存しました。ダウンロードを確認してください。",sav_no:"ダウンロードをキャンセルしました。",sav_na:"このビューではダウンロードできません。ブラウザで開いてください。",busy:"ファイルを準備中…",
+ask:"Deskに聞く",ask_ph:"このデザインや原則について質問",send:"送信",hello_a:"こんにちは、Deskです。デザインの原則や次の一手を聞いてください。",think:"考え中…",ask_err:"今は答えられませんでした。少し後でもう一度。",speak:"回答を読み上げる",mic:"話す",
+theme:"ライト／ダークを切り替え",hap:"触覚と効果音",
+rpt:{title:"デザインレポート",meta:"プロフィール",type:"デザインの種類",brief:"ブリーフ",date:"日付",sum:"概要",applied:"適用",left:"そのまま",open:"未決定",change:"変更",page:"ページ"}}
+};
+T.ja.types.logo="ロゴ・ブランドアイデンティティ";
+const T2={
+en:{tab_ai:"AI recreation",tab_px:"Quick tone edit",show_diff:"Show what changed",hide_diff:"Hide changes",ai_note:"OpenAI's image model recreated your design with the changes you ticked. AI image models can slightly alter small text and logos, so check every word and detail before you use it.",ai_fail:"The AI recreation could not be completed, so this shows the quick tone edit instead.",ai_none:"Tick at least one change to get a recreated design.",app_steps:["Reading your choices","Recreating your design with the ticked changes","Keeping text, photos and logos from your original","Finishing the render"],eyebrow:"AI design review, grounded in research",cta_note:"About 2 minutes. JPG or PNG.",trust:["Built on 24 research papers","Contrast","Typography","Colour","Attention"],how:"Layout",lay:"Layout",
+ note:"Only the changes you ticked were applied. Text, logos and data are not rewritten.",
+ chips:["What is lacking in my design?","What makes good contrast?","What happens after I tick?"],voice_na:"Voice input is not available in this view. You can type instead.",listening:"Listening…",
+ la:{contrast:"Contrast is about how clearly text separates from its background. Reading stays fast over a wide range, but small text near the visibility threshold gets hard to read, so give it a comfortable margin.",tick:"Ticked check points are applied to your design, one by one, as edits. Crossed ones are left alone. You can compare before and after with the slider.",format:"PDF suits print, JPG suits social posts, and PNG suits logos and screens. The most useful one for your design is shown first.",colour:"Colour works best with a clear main hue, one accent and enough lightness difference between text and background.",type:"Choose familiar letter shapes, keep sizes comfortable and limit yourself to two typefaces.",generic:"I can explain design principles like contrast, type, colour, hierarchy and spacing, or what to do next. Ask me anything about your design."},
+ m1:"Check point 1",m1t:"The date is hard to read",m1d:"Low contrast against the photo. Raise the text contrast.",m2:"Before and after",m3:"7 principles",m3d:"checked on every design",m4:"24",m4d:"research papers behind the checks",m5:"3",m5d:"download formats"},
+hi:{eyebrow:"AI डिज़ाइन समीक्षा, शोध पर आधारित",cta_note:"लगभग 2 मिनट। JPG या PNG।",trust:["24 शोध पत्रों पर आधारित","कॉन्ट्रास्ट","टाइपोग्राफ़ी","रंग","ध्यान"],how:"लेआउट",lay:"लेआउट",
+ note:"सिर्फ़ वही बदलाव लागू हुए जो आपने टिक किए। टेक्स्ट, लोगो और डेटा दोबारा नहीं लिखे जाते।",
+ chips:["अच्छा कॉन्ट्रास्ट क्या है?","टिक करने के बाद क्या होता है?","कौन-सा फ़ॉर्मैट डाउनलोड करूँ?"],voice_na:"इस व्यू में वॉइस इनपुट उपलब्ध नहीं है। आप टाइप कर सकते हैं।",listening:"सुन रहा हूँ…",
+ la:{contrast:"कॉन्ट्रास्ट बताता है कि टेक्स्ट बैकग्राउंड से कितना साफ़ अलग दिखता है। छोटा टेक्स्ट दिखने की सीमा के पास पढ़ना मुश्किल हो जाता है, इसलिए पर्याप्त अंतर रखें।",tick:"टिक किए गए चेक पॉइंट आपके डिज़ाइन में एक-एक करके लागू होते हैं। क्रॉस किए गए छोड़ दिए जाते हैं। स्लाइडर से पहले और बाद की तुलना करें।",format:"प्रिंट के लिए PDF, सोशल पोस्ट के लिए JPG, और लोगो या स्क्रीन के लिए PNG अच्छा रहता है। आपके डिज़ाइन के लिए सबसे उपयोगी पहले दिखता है।",colour:"रंग तब बेहतर काम करते हैं जब एक मुख्य रंग, एक एक्सेंट और टेक्स्ट व बैकग्राउंड के बीच साफ़ हल्कापन-अंतर हो।",type:"जाने-पहचाने अक्षर आकार चुनें, साइज़ आरामदायक रखें और दो से ज़्यादा टाइपफ़ेस न लें।",generic:"मैं कॉन्ट्रास्ट, टाइप, रंग, हायरार्की और स्पेसिंग जैसे सिद्धांत या अगला कदम समझा सकता हूँ। अपने डिज़ाइन के बारे में पूछिए।"},
+ m1:"चेक पॉइंट 1",m1t:"तारीख़ पढ़ने में मुश्किल है",m1d:"फ़ोटो के सामने कॉन्ट्रास्ट कम है। टेक्स्ट का कॉन्ट्रास्ट बढ़ाएँ।",m2:"पहले और बाद",m3:"7 सिद्धांत",m3d:"हर डिज़ाइन पर जाँचे गए",m4:"24",m4d:"शोध पत्र जाँच के पीछे",m5:"3",m5d:"डाउनलोड फ़ॉर्मैट"},
+es:{eyebrow:"Revisión de diseño con IA, basada en investigación",cta_note:"Unos 2 minutos. JPG o PNG.",trust:["Basado en 24 estudios","Contraste","Tipografía","Color","Atención"],how:"Diseño",lay:"Diseño",
+ note:"Solo se aplicaron los cambios que marcaste. Los textos, logotipos y datos no se reescriben.",
+ chips:["¿Qué es un buen contraste?","¿Qué pasa al marcar?","¿Qué formato descargo?"],voice_na:"La entrada de voz no está disponible en esta vista. Puedes escribir.",listening:"Escuchando…",
+ la:{contrast:"El contraste es cuánto se separa el texto de su fondo. El texto pequeño cerca del umbral de visibilidad se lee mal, así que deja un margen cómodo.",tick:"Los puntos marcados se aplican a tu diseño como ediciones, uno a uno. Los tachados se dejan igual. Compara antes y después con el deslizador.",format:"PDF para imprimir, JPG para redes y PNG para logotipos y pantallas. El más útil para tu diseño aparece primero.",colour:"El color funciona mejor con un tono principal claro, un acento y diferencia de luminosidad entre texto y fondo.",type:"Elige formas de letra familiares, tamaños cómodos y no más de dos tipografías.",generic:"Puedo explicar principios como contraste, tipografía, color, jerarquía y espaciado, o qué hacer ahora. Pregúntame sobre tu diseño."},
+ m1:"Punto 1",m1t:"La fecha se lee mal",m1d:"Poco contraste con la foto. Sube el contraste del texto.",m2:"Antes y después",m3:"7 principios",m3d:"revisados en cada diseño",m4:"24",m4d:"estudios detrás de las revisiones",m5:"3",m5d:"formatos de descarga"},
+fr:{eyebrow:"Revue de design par IA, fondée sur la recherche",cta_note:"Environ 2 minutes. JPG ou PNG.",trust:["Fondé sur 24 études","Contraste","Typographie","Couleur","Attention"],how:"Mise en page",lay:"Mise en page",
+ note:"Seuls les changements cochés ont été appliqués. Textes, logos et données ne sont pas réécrits.",
+ chips:["Qu'est-ce qu'un bon contraste ?","Que se passe-t-il quand je coche ?","Quel format télécharger ?"],voice_na:"La saisie vocale n'est pas disponible dans cette vue. Vous pouvez écrire.",listening:"J'écoute…",
+ la:{contrast:"Le contraste mesure à quel point le texte se détache du fond. Un petit texte proche du seuil de visibilité se lit mal : gardez une marge confortable.",tick:"Les points cochés sont appliqués à votre design, un par un. Les points barrés sont laissés tels quels. Comparez avant et après avec le curseur.",format:"PDF pour l'impression, JPG pour les réseaux, PNG pour les logos et écrans. Le plus utile pour votre design est affiché en premier.",colour:"La couleur fonctionne mieux avec une teinte principale claire, un accent et un écart de luminosité entre texte et fond.",type:"Choisissez des formes de lettres familières, des tailles confortables et deux polices au maximum.",generic:"Je peux expliquer contraste, typographie, couleur, hiérarchie et espacement, ou la prochaine étape. Posez-moi vos questions."},
+ m1:"Point 1",m1t:"La date est difficile à lire",m1d:"Faible contraste avec la photo. Augmentez le contraste du texte.",m2:"Avant et après",m3:"7 principes",m3d:"vérifiés sur chaque design",m4:"24",m4d:"études derrière les contrôles",m5:"3",m5d:"formats de téléchargement"},
+ja:{eyebrow:"研究に基づくAIデザインレビュー",cta_note:"約2分。JPGまたはPNG。",trust:["24本の研究に基づく","コントラスト","タイポグラフィ","色","注意"],how:"レイアウト",lay:"レイアウト",
+ note:"チェックした変更だけを適用しました。文字、ロゴ、データは書き換えません。",
+ chips:["良いコントラストとは？","チェックすると何が起きる？","どの形式で保存すべき？"],voice_na:"このビューでは音声入力を使えません。文字で入力できます。",listening:"聞いています…",
+ la:{contrast:"コントラストは文字が背景からどれだけはっきり分かれるかです。小さい文字は視認の限界に近いと読みにくいので、余裕を持たせましょう。",tick:"チェックした項目は編集として一つずつデザインに適用されます。×は触れません。スライダーでビフォーとアフターを比べられます。",format:"印刷はPDF、SNSはJPG、ロゴや画面はPNGが向いています。このデザインに最適なものが先頭に出ます。",colour:"色は主色を一つ、アクセントを一つ、文字と背景に明るさの差を持たせるとうまくいきます。",type:"見慣れた字形、読みやすいサイズ、書体は二つまでが基本です。",generic:"コントラスト、書体、色、ヒエラルキー、余白などの原則や次の一手を説明できます。デザインについて聞いてください。"},
+ m1:"チェックポイント1",m1t:"日付が読みにくい",m1d:"写真に対してコントラストが低めです。文字のコントラストを上げましょう。",m2:"ビフォーとアフター",m3:"7原則",m3d:"すべてのデザインで確認",m4:"24",m4d:"本の研究が根拠",m5:"3",m5d:"種類の保存形式"}
+};
+Object.keys(T2).forEach(l=>Object.assign(T[l],T2[l]));
+const LANGNAME={en:"English",hi:"Hindi",es:"Spanish",fr:"French",ja:"Japanese"};
+const GREET=[["Hello","#0F9E86"],["नमस्ते","#E4572E"],["Hola","#7B4FD6"],["Bonjour","#2F6FDE"],["こんにちは","#D6458C"],["Ciao","#1E9E8F"],["مرحبا","#E8832A"],["Olá","#4C9A2A"],["안녕하세요","#D23F3F"],["Hallo","#2F6FDE"],["Привет","#7B4FD6"],["你好","#E4572E"]];
+const ROLES=["student","junior","senior","free","owner","market","dev","edu"];
+const TYPES=[["social","#D6458C"],["story","#7B4FD6"],["poster","#E4572E"],["logo","#16213E"],["editorial","#2F6FDE"],["web","#12A08A"],["app","#1E9E8F"],["slide","#E8832A"],["pack","#4C9A2A"],["ad","#D23F3F"],["thumb","#7B4FD6"],["card","#2F6FDE"],["info","#12A08A"],["abstract","#D6458C"],["other","#6B7280"]];
+const PRINT=["poster","pack","card","editorial"],PIXEL=["logo","app","slide","info"];
+
+/* ---------- state ---------- */
+const S={custom:[],lang:"en",step:"hello",role:null,type:null,brief:"",file:null,base:null,thumb:null,findings:[],dec:{},active:null,after:null,haptics:true,usedClaude:false,speak:false,chat:[],gi:0,hv:"A"};
+try{const l=localStorage.getItem("rd.lang");if(l&&T[l])S.lang=l;const hv=localStorage.getItem("rd.hv");if(hv==="A"||hv==="B")S.hv=hv;const h=localStorage.getItem("rd.hap");if(h==="0")S.haptics=false;}catch(e){}
+const t=(k)=>{const v=(T[S.lang]&&T[S.lang][k]);return v!==undefined?v:T.en[k]};
+const fmt=(s,o)=>s.replace(/\{(\w+)\}/g,(m,k)=>o[k]);
+const $=(s,r)=>(r||document).querySelector(s);
+let timers=[];const later=(f,ms)=>{const id=setTimeout(f,ms);timers.push(id);return id};
+function clearTimers(){timers.forEach(clearTimeout);timers=[];if(typeof stopHello==="function")stopHello()}
+
+/* ---------- caps ---------- */
+let CAP={sample:null,tts:null,dict:null,dl:null,imgOK:false};
+const CAPp={};
+const useCap=(n)=>{try{return Promise.resolve(claude.use(n)).catch(()=>null)}catch(e){return Promise.resolve(null)}};
+CAPp.sample=useCap("sample").then(async v=>{CAP.sample=v;try{if(v&&v.limits)CAP.imgOK=!!(await v.limits()).images}catch(e){}return v});
+CAPp.tts=useCap("tts").then(v=>{CAP.tts=v;return v});
+CAPp.dict=useCap("dictation").then(v=>{CAP.dict=v;bindDict();return v});
+CAPp.dl=useCap("downloads").then(v=>{CAP.dl=v;return v});
+const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
+const L5=(o)=>o[S.lang]||o.en;
+const mkOwn=(v)=>({id:"own"+Date.now()+Math.floor(Math.random()*999),own:true,title:"Designer's own request",short:v,detail:v,change:v,lesson:"",principle:"",source:"",severity:"medium",box:null,fix:{op:"none",amount:0,label:v.slice(0,100),dx:0,dy:0}});
+const DICT={on:false,cb:null};
+function bindDict(){if(!CAP.dict||bindDict.done)return;bindDict.done=true;try{CAP.dict.onFinal(({text})=>{if(DICT.cb)DICT.cb(text)});CAP.dict.onState(({state})=>{DICT.on=state==="listening";document.querySelectorAll(".mic").forEach(b=>b.classList.toggle("listening",DICT.on))})}catch(e){}}
+function micClick(cb){if(!CAP.dict){toast(t("voice_na"));return}DICT.cb=cb;try{if(DICT.on){CAP.dict.stop()}else{const p=CAP.dict.start();if(p&&p.catch)p.catch(e=>{if(e&&(e.code==="not_granted"||e.code==="unavailable"))toast(t("voice_na"))})}}catch(e){toast(t("voice_na"))}}
+
+/* ---------- haptics ---------- */
+let AC=null;
+function haptic(kind){
+ if(!S.haptics)return;
+ try{if(navigator.vibrate)navigator.vibrate(kind==="yes"?[14]:kind==="no"?[10,40,10]:kind==="done"?[20,50,20,50,40]:[8])}catch(e){}
+ try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();const o=AC.createOscillator(),g=AC.createGain();o.connect(g);g.connect(AC.destination);
+  const f={yes:[660,880],no:[300,200],tap:[520,520],done:[523,784]}[kind]||[500,500];o.type="sine";o.frequency.setValueAtTime(f[0],AC.currentTime);o.frequency.exponentialRampToValueAtTime(f[1],AC.currentTime+.09);
+  g.gain.setValueAtTime(.0001,AC.currentTime);g.gain.exponentialRampToValueAtTime(.08,AC.currentTime+.01);g.gain.exponentialRampToValueAtTime(.0001,AC.currentTime+.14);o.start();o.stop(AC.currentTime+.16)}catch(e){}
+}
+function toast(m){const e=$("#toast");e.textContent=m;e.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove("show"),3200)}
+
+/* ---------- shell ---------- */
+const STEPNO={hello:0,who:1,type:2,brief:3,upload:4,scan:5,review:5,apply:6,result:6};
+function shell(){
+ $("#home").innerHTML=LOGO+"<b>Review Desk</b>";
+ const dark=document.documentElement.dataset.theme?document.documentElement.dataset.theme==="dark":matchMedia("(prefers-color-scheme:dark)").matches;
+ $("#theme").innerHTML=ic(dark?"sun":"moon");$("#theme").setAttribute("aria-label",t("theme"));
+ $("#hap").innerHTML=ic("hap");$("#hap").setAttribute("aria-pressed",S.haptics);$("#hap").setAttribute("aria-label",t("hap"));
+ $("#lang").value=S.lang;document.documentElement.lang=S.lang;
+ const n=STEPNO[S.step];$("#prog").style.display=n?"flex":"none";
+ $("#prog").innerHTML=[1,2,3,4,5,6].map(i=>'<i class="'+(i<=n?"on":"")+'"></i>').join("");
+ const f=$("#fab");f.innerHTML=ic("chat")+"<span>"+esc(t("ask"))+"</span>";f.setAttribute("aria-label",t("ask"));
+ $("#pt").textContent=t("ask");$("#askin").placeholder=t("ask_ph");$("#asksend").textContent=t("send");
+ $("#pclose").innerHTML=ic("x");$("#askmic").innerHTML=ic("mic");$("#askmic").setAttribute("aria-label",t("mic"));
+ $("#spk").innerHTML=ic("spk");$("#spk").setAttribute("aria-label",t("speak"));$("#spk").setAttribute("aria-pressed",S.speak);
+}
+function go(step){clearTimers();S.step=step;render();window.scrollTo({top:0,behavior:"smooth"})}
+function render(first){
+ shell();const app=$("#app");const fn=VIEWS[S.step];app.innerHTML='<div class="screen" id="scr"></div>';fn($("#scr"));
+}
+const VIEWS={};
+
+/* ---------- hello ---------- */
+function typeClick(){
+ if(!S.haptics||!AC||AC.state!=="running")return;
+ try{const len=Math.floor(AC.sampleRate*.03),buf=AC.createBuffer(1,len,AC.sampleRate),ch=buf.getChannelData(0);
+  for(let i=0;i<len;i++)ch[i]=(Math.random()*2-1)*Math.pow(1-i/len,3);
+  const s=AC.createBufferSource();s.buffer=buf;const f=AC.createBiquadFilter();f.type="bandpass";f.frequency.value=1800+Math.random()*1400;f.Q.value=.9;const g=AC.createGain();g.gain.value=.35;
+  s.connect(f);f.connect(g);g.connect(AC.destination);s.start()}catch(e){}
+}
+function unlockAudio(){try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();if(AC.state==="suspended")AC.resume()}catch(e){}}
+addEventListener("pointerdown",unlockAudio,{passive:true});addEventListener("keydown",unlockAudio);
+const LOGO_SM=LOGO;
+function illustration(){return '<svg viewBox="0 0 600 520" role="img" aria-label="Illustration: a design in a browser window with check points, a magnifier, sticky notes, a pencil and colour swatches">'+
+'<g class="fl d2"><g transform="rotate(-6 90 60)"><rect class="ln" x="44" y="14" width="104" height="92" rx="8" style="fill:color-mix(in srgb,var(--teal-s) 22%,var(--surface))"/><path class="ln" d="M62 44h66M62 62h50M62 80h58"/></g></g>'+
+'<g class="fl"><g transform="rotate(-3 220 190)"><rect class="ln fs" x="64" y="64" width="340" height="260" rx="16"/><path class="ln" d="M64 106h340"/><circle class="fo" cx="86" cy="86" r="5"/><circle class="ft" cx="104" cy="86" r="5"/><circle cx="122" cy="86" r="5" style="fill:var(--line)"/>'+
+'<rect class="ln" x="88" y="126" width="196" height="136" rx="8" style="fill:color-mix(in srgb,var(--teal-s) 14%,var(--surface))"/><circle class="fo" cx="124" cy="160" r="15"/><path class="ln" d="M88 262l58-72 40 44 32-32 66 60" style="fill:color-mix(in srgb,var(--teal-s) 40%,var(--surface))"/>'+
+'<path class="ln" d="M306 140h78M306 160h60M306 180h70" style="stroke-width:6;opacity:.35"/><rect class="fi" x="306" y="206" width="86" height="28" rx="14"/><path class="ln" d="M88 286h160M88 304h110" style="stroke-width:5;opacity:.3"/></g></g>'+
+'<g class="fl d3"><rect class="ln fs" x="360" y="116" width="214" height="68" rx="14"/><path class="ln" d="M384 142h96M384 160h70" style="stroke-width:5;opacity:.4"/><circle class="ft" cx="530" cy="150" r="15"/><path d="M522 150l6 6 11-12" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>'+
+'<rect class="ln fs" x="384" y="204" width="190" height="68" rx="14"/><path class="ln" d="M406 230h82M406 248h60" style="stroke-width:5;opacity:.4"/><circle cx="522" cy="238" r="15" style="fill:var(--bad);stroke:var(--ink);stroke-width:2.4"/><path d="M515 231l14 14M529 231l-14 14" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/></g>'+
+'<g class="fl d2"><circle class="ln" cx="150" cy="318" r="54" style="fill:color-mix(in srgb,var(--surface) 55%,transparent)"/><path class="ln" d="M190 358l44 44" style="stroke-width:11"/><circle class="ft" cx="150" cy="318" r="20"/><path d="M140 318l8 8 14-16" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></g>'+
+'<g class="fl"><g transform="rotate(7 490 390)"><rect class="ln" x="436" y="330" width="116" height="104" rx="6" style="fill:color-mix(in srgb,var(--orange) 24%,var(--surface))"/><path class="ln" d="M456 362h70M456 382h52M456 402h62"/></g></g>'+
+'<g class="fl d3"><rect class="ln fs" x="60" y="420" width="92" height="84" rx="14"/><text x="82" y="480" style="font-family:var(--display);font-size:50px;fill:var(--ink)">Aa</text><path class="ln fo" d="M80 492h46" style="stroke:var(--orange);stroke-width:4"/></g>'+
+'<g class="fl"><g transform="translate(250 470) rotate(-38)"><rect class="ln fo" x="0" y="0" width="30" height="40" rx="6"/><rect class="ln fs" x="30" y="0" width="30" height="40"/><path class="ln" d="M40 0v40M50 0v40"/><rect class="ln" x="60" y="0" width="150" height="40" style="fill:color-mix(in srgb,var(--teal-s) 40%,var(--surface))"/><path class="ln fs" d="M210 0l62 20-62 20z"/><path class="fi" d="M250 12l22 8-22 8z"/></g></g>'+
+'<g><circle class="ft" cx="440" cy="480" r="13"/><circle class="fo" cx="476" cy="480" r="13"/><circle class="fi" cx="512" cy="480" r="13"/><circle cx="548" cy="480" r="13" style="fill:#7B4FD6"/><path class="ln" d="M432 506h124" style="stroke-width:1.8;opacity:.4"/></g>'+
+'<path class="ln dr" pathLength="1" d="M22 360q16-24 32 0t32 0t32 0" style="stroke:var(--orange);stroke-width:3.4"/>'+
+'<path class="ln dr" pathLength="1" d="M404 70q40-52 112-20" style="stroke-dasharray:1;stroke-width:2"/><path class="ln" d="M498 40l18 10-6 20" style="stroke-width:2"/>'+
+'<path class="ln fo" d="M560 330l5 12 12 5-12 5-5 12-5-12-12-5 12-5z" style="stroke:none;opacity:.9"/><path class="ln ft" d="M30 250l4 9 9 4-9 4-4 9-4-9-9-4 9-4z" style="stroke:none"/></svg>'}
+const hello={i:0,tim:null,hold:null};
+function stopHello(){clearTimeout(hello.tim);hello.tim=null}
+function startHello(){
+ stopHello();const gr=$("#gr"),ty=$("#ty");if(!gr||!ty)return;let n=S.gi=S.gi||0;
+ const setG=(s,c)=>{gr.innerHTML="";const lat=/^[\u0000-\u024F\s]+$/.test(s),spn=$(".hl .sp");if(spn)spn.textContent=" ";(/^[\u0000-\u024F\s]+$/.test(s)?[...s]:[s]).forEach((ch,i)=>{const sp=document.createElement("span");sp.textContent=ch===" "?" ":ch;sp.style.setProperty('--gc',c);sp.style.animationDelay=(i*45)+"ms";gr.appendChild(sp)})};
+ const reduce=matchMedia("(prefers-reduced-motion:reduce)").matches;
+ const cycle=()=>{if(!$("#gr"))return;const g=GREET[n%GREET.length];const w=t("aud")[n%t("aud").length];n++;S.gi=n;setG(g[0],g[1]);
+  if(reduce){ty.textContent=w;hello.tim=setTimeout(cycle,2400);return}
+  let k=0;ty.textContent="";const typing=()=>{if(!$("#ty"))return;if(k<w.length){k++;ty.textContent=w.slice(0,k);typeClick();hello.tim=setTimeout(typing,85+Math.random()*50)}else{hello.tim=setTimeout(erase,1500)}};
+  const erase=()=>{if(!$("#ty"))return;if(k>0){k--;ty.textContent=w.slice(0,k);hello.tim=setTimeout(erase,38)}else hello.tim=setTimeout(cycle,260)};
+  hello.tim=setTimeout(typing,650)};
+ cycle()}
+VIEWS.hello=function(el){
+ const L=S.hv==="B"?"B":"A";
+ const head='<h1 class="hl" aria-label="Hello"><span class="g" id="gr"></span><span class="sp"> </span><span class="ty" id="ty"></span><i class="caret" aria-hidden="true"></i></h1>';
+ const seg='<div class="lay"><span>'+esc(t("lay"))+'</span><div class="seg" role="group"><button data-v="A" aria-pressed="'+(L==="A")+'">A</button><button data-v="B" aria-pressed="'+(L==="B")+'">B</button></div></div>';
+ const cta='<div class="cta"><button class="btn" id="go">'+esc(t("start"))+ic("arrow")+'</button></div>';
+ if(L==="A"){
+  el.innerHTML='<section class="hA"><div>'+head+'<p class="lead">'+esc(t("hq"))+'</p><p class="hs">'+esc(t("hs"))+'</p>'+cta+'</div><div class="illus">'+illustration()+'</div></section>'+seg;
+ }else{
+  el.innerHTML='<section class="hB">'+head+'<p class="lead">'+esc(t("hq"))+'</p><p class="hs">'+esc(t("hs"))+'</p>'+cta+
+  ''+'</section>'+seg;
+ }
+ $("#go").onclick=()=>{haptic("tap");go("who")};
+ el.querySelectorAll(".seg button").forEach(b=>b.onclick=()=>{S.hv=b.dataset.v;try{localStorage.setItem("rd.hv",S.hv)}catch(e){}haptic("tap");render()});
+ startHello();
+};
+/* ---------- who ---------- */
+VIEWS.who=function(el){
+ el.innerHTML='<div class="wrap"><div class="kicker">1 / 6</div><h2 class="h2">'+esc(t("who_t"))+'</h2><p class="sub">'+esc(t("who_s"))+'</p><div class="grid" id="g"></div><div class="nav"><button class="btn ghost" id="b">'+ic("back")+esc(t("back"))+'</button><button class="btn" id="n" '+(S.role?"":"disabled")+'>'+esc(t("next"))+ic("arrow")+'</button></div></div>';
+ const g=$("#g");ROLES.forEach(r=>{const b=document.createElement("button");b.className="opt";b.setAttribute("aria-pressed",S.role===r);b.innerHTML='<span class="ic">'+ic(r)+'</span><span class="t">'+esc(t("roles")[r])+'</span>';
+  b.onclick=()=>{S.role=r;haptic("tap");[...g.children].forEach(c=>c.setAttribute("aria-pressed","false"));b.setAttribute("aria-pressed","true");$("#n").disabled=false};g.appendChild(b)});
+ $("#b").onclick=()=>go("hello");$("#n").onclick=()=>go("type");
+};
+/* ---------- type ---------- */
+VIEWS.type=function(el){
+ el.innerHTML='<div class="wrap"><div class="kicker">2 / 6</div><h2 class="h2">'+esc(t("type_t"))+'</h2><p class="sub">'+esc(t("type_s"))+'</p><div class="chips" id="g"></div><div class="nav"><button class="btn ghost" id="b">'+ic("back")+esc(t("back"))+'</button><button class="btn" id="n" '+(S.type?"":"disabled")+'>'+esc(t("next"))+ic("arrow")+'</button></div></div>';
+ const g=$("#g");TYPES.forEach(([k,c])=>{const b=document.createElement("button");b.className="opt";b.setAttribute("aria-pressed",S.type===k);b.innerHTML='<span class="dot" style="background:'+c+'"></span><span class="t">'+esc(t("types")[k])+'</span>';
+  b.onclick=()=>{S.type=k;haptic("tap");[...g.children].forEach(c=>c.setAttribute("aria-pressed","false"));b.setAttribute("aria-pressed","true");$("#n").disabled=false};g.appendChild(b)});
+ $("#b").onclick=()=>go("who");$("#n").onclick=()=>go("brief");
+};
+/* ---------- brief ---------- */
+VIEWS.brief=function(el){
+ el.innerHTML='<div class="wrap"><div class="kicker">3 / 6</div><h2 class="h2">'+esc(t("brief_t"))+'</h2><p class="sub">'+esc(t("brief_s"))+'</p><div class="field"><textarea id="tx" maxlength="600" aria-label="'+esc(t("brief_t"))+'" placeholder="'+esc(t("brief_ph"))+'"></textarea><button class="ibtn mic" id="mic" type="button" aria-label="'+esc(t("mic"))+'">'+ic("mic")+'</button></div><div class="count" id="ct"></div><div class="nav"><button class="btn ghost" id="b">'+ic("back")+esc(t("back"))+'</button><button class="btn" id="n" disabled>'+esc(t("next"))+ic("arrow")+'</button></div></div>';
+ const tx=$("#tx");tx.value=S.brief;
+ const upd=()=>{S.brief=tx.value;$("#ct").textContent=fmt(t("chars"),{n:tx.value.trim().length});$("#n").disabled=tx.value.trim().length<8};
+ tx.oninput=upd;upd();
+ $("#b").onclick=()=>go("type");$("#n").onclick=()=>go("upload");
+ $("#mic").onclick=()=>micClick((txt)=>{tx.value=(tx.value+" "+txt).trim();upd()});
+};
+function dictate(btn,onText){
+ btn.hidden=false;let on=false;
+ try{CAP.dict.onFinal(({text})=>onText(text,true));CAP.dict.onState(({state})=>{on=state==="listening";btn.style.background=on?"var(--orange)":"";btn.style.color=on?"#fff":""})}catch(e){}
+ btn.onclick=()=>{try{if(on){CAP.dict.stop()}else{CAP.dict.start().catch(()=>{})}}catch(e){}};
+}
+/* ---------- upload ---------- */
+VIEWS.upload=function(el){
+ el.innerHTML='<div class="wrap"><div class="kicker">4 / 6</div><h2 class="h2">'+esc(t("up_t"))+'</h2><p class="sub">'+esc(t("up_s"))+'</p><div id="zone"></div><div class="err" id="er" role="alert"></div><input type="file" id="fi" accept="image/jpeg,image/png,.jpg,.jpeg,.png" hidden><div class="nav"><button class="btn ghost" id="b">'+ic("back")+esc(t("back"))+'</button><button class="btn teal" id="n" '+(S.base?"":"disabled")+'>'+ic("spark")+esc(t("review_btn"))+'</button></div></div>';
+ const zone=$("#zone"),fi=$("#fi");
+ function drawDrop(){zone.innerHTML='<div class="drop" id="dp" tabindex="0" role="button" aria-label="'+esc(t("drop"))+'">'+ic("up")+'<b>'+esc(t("drop"))+'</b><span class="note">'+esc(t("up_s"))+'</span></div>';
+  const dp=$("#dp");dp.onclick=()=>fi.click();dp.onkeydown=(e)=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();fi.click()}};
+  ["dragover","dragenter"].forEach(ev=>dp.addEventListener(ev,e=>{e.preventDefault();dp.classList.add("over")}));
+  ["dragleave","drop"].forEach(ev=>dp.addEventListener(ev,e=>{e.preventDefault();dp.classList.remove("over")}));
+  dp.addEventListener("drop",e=>{const f=e.dataTransfer&&e.dataTransfer.files[0];if(f)take(f)})}
+ function drawDone(pct,done){zone.innerHTML='<div class="up-row"><img alt="" src="'+S.thumb+'"><div class="barwrap"><b>'+esc(S.file.name)+'</b><div class="bar" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><b style="width:'+pct+'%"></b></div>'+(done?'<div class="okmsg"><svg viewBox="0 0 24 24">'+P.check+'</svg>'+esc(t("up_ok"))+'</div>':'')+'</div><button class="btn ghost" id="rp" style="min-height:44px;padding:0 14px">'+esc(t("replace"))+'</button></div>';
+  const r=$("#rp");if(r)r.onclick=()=>fi.click()}
+ function take(f){
+  $("#er").textContent="";
+  const okType=/image\/(jpeg|png)/.test(f.type)||/\.(jpe?g|png)$/i.test(f.name);
+  if(!okType){$("#er").textContent=t("bad_type");return}
+  if(f.size>15*1024*1024){$("#er").textContent=t("too_big");return}
+  const rd=new FileReader();$("#n").disabled=true;
+  rd.onprogress=(e)=>{if(e.lengthComputable&&S.thumb&&S.file===f)drawDone(Math.round(e.loaded/e.total*60),false)};
+  rd.onload=()=>{const url=rd.result;const im=new Image();
+   im.onload=()=>{S.file=f;S.base=toCanvas(im,2000);S.thumb=thumbOf(S.base,240);S.findings=[];S.dec={};S.after=null;
+    let p=60;drawDone(p,false);const iv=setInterval(()=>{p+=8;if(p>=100){clearInterval(iv);drawDone(100,true);$("#n").disabled=false;haptic("yes")}else drawDone(p,false)},70)};
+   im.onerror=()=>{$("#er").textContent=t("bad_img")};im.src=url};
+  rd.onerror=()=>{$("#er").textContent=t("bad_img")};
+  S.file=f;S.thumb="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=";rd.readAsDataURL(f)}
+ fi.onchange=()=>{if(fi.files[0])take(fi.files[0])};
+ if(S.base){drawDone(100,true)}else drawDrop();
+ $("#b").onclick=()=>go("brief");$("#n").onclick=()=>go("scan");
+};
+function toCanvas(im,max){const s=Math.min(1,max/Math.max(im.naturalWidth,im.naturalHeight));const c=document.createElement("canvas");c.width=Math.max(1,Math.round(im.naturalWidth*s));c.height=Math.max(1,Math.round(im.naturalHeight*s));const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);return c}
+function thumbOf(c,max){const s=Math.min(1,max/Math.max(c.width,c.height));const o=document.createElement("canvas");o.width=Math.round(c.width*s);o.height=Math.round(c.height*s);o.getContext("2d").drawImage(c,0,0,o.width,o.height);return o.toDataURL("image/jpeg",.8)}
+const urlOf=(c,q)=>new Promise(r=>c.toBlob(b=>r(URL.createObjectURL(b)),"image/jpeg",q||.92));
+
+/* ---------- analysis: local metrics ---------- */
+function metrics(c){
+ const s=200/Math.max(c.width,c.height),w=Math.max(8,Math.round(c.width*Math.min(1,s))),h=Math.max(8,Math.round(c.height*Math.min(1,s)));
+ const o=document.createElement("canvas");o.width=w;o.height=h;const x=o.getContext("2d");x.drawImage(c,0,0,w,h);const d=x.getImageData(0,0,w,h).data;
+ const g=new Float32Array(w*h);let sr=0,sg=0,sb=0,sat=0,m=0;
+ for(let i=0,p=0;i<d.length;i+=4,p++){const r=d[i],gg=d[i+1],b=d[i+2];g[p]=(.299*r+.587*gg+.114*b)/255;m+=g[p];sr+=r;sg+=gg;sb+=b;const mx=Math.max(r,gg,b),mn=Math.min(r,gg,b);sat+=mx?(mx-mn)/mx:0}
+ const n=w*h;m/=n;let v=0;for(let p=0;p<n;p++)v+=(g[p]-m)*(g[p]-m);const std=Math.sqrt(v/n);
+ let edges=0,lap=0,lc=0;const N=4;const cell=[];for(let i=0;i<N*N;i++)cell.push({e:0,n:0,s:0,s2:0});
+ for(let y=1;y<h-1;y++)for(let xx=1;xx<w-1;xx++){const p=y*w+xx;const gx=g[p+1]-g[p-1],gy=g[p+w]-g[p-w];const e=Math.abs(gx)+Math.abs(gy);
+  const L=g[p-1]+g[p+1]+g[p-w]+g[p+w]-4*g[p];lap+=L*L;lc++;
+  const ci=Math.min(N-1,Math.floor(y/h*N))*N+Math.min(N-1,Math.floor(xx/w*N));const C=cell[ci];C.n++;C.s+=g[p];C.s2+=g[p]*g[p];if(e>.25){edges++;C.e++}}
+ cell.forEach((C,i)=>{const mu=C.s/(C.n||1);C.std=Math.sqrt(Math.max(0,C.s2/(C.n||1)-mu*mu));C.ed=C.e/(C.n||1);C.i=i;C.x=(i%N)/N;C.y=Math.floor(i/N)/N});
+ return{mean:m,std,sat:sat/n,edge:edges/lc,lap:lap/lc*255*255,r:sr/n,g:sg/n,b:sb/n,cell,N};
+}
+function localFindings(c){
+ const M=metrics(c),F=[];
+ if(M.std<.17)F.push({title:"The overall contrast is flat",short:"Light and dark areas sit close together, so shapes and text blend.",detail:"Reading stays fast across a wide range of contrast but drops sharply when text gets close to the visibility threshold, so small text needs a comfortable margin. Lifting the tonal range separates content from background.",principle:"Contrast and readability",source:"Legge, Rubin and Luebker 1987",severity:M.std<.1?"high":"medium",box:null,fix:{op:"contrast",amount:.35,label:"Raise overall contrast"}});
+ if(M.mean<.3)F.push({title:"The design reads as too dark",short:"Detail in the shadows is hard to see, which weakens the first look.",detail:"People form an impression of appeal within a fraction of a second, and heavy dark areas hide detail. Opening the shadows keeps the mood while restoring detail.",principle:"First impression",source:"Lindgaard et al. 2006",severity:"medium",box:null,fix:{op:"brightness",amount:.3,label:"Lift the shadows a little"}});
+ if(M.mean>.8)F.push({title:"The design looks washed out",short:"Very bright areas dominate and thin details fade.",detail:"A very bright page loses edge definition, so thin type and fine lines weaken. Easing the brightness restores their edges.",principle:"Contrast and readability",source:"Legge et al. 1987",severity:"low",box:null,fix:{op:"brightness",amount:-.2,label:"Ease the brightest areas"}});
+ if(M.sat<.12)F.push({title:"The colours feel muted",short:"There is little colour energy, so the design may be forgettable.",detail:"Perceived colourfulness is one of the quick signals that shape a first impression of a visual. A modest saturation lift adds life without changing the palette.",principle:"Colour and first impression",source:"Reinecke et al. 2013",severity:"low",box:null,fix:{op:"saturation",amount:.3,label:"Add a little saturation"}});
+ if(M.sat>.62)F.push({title:"The colours are very intense",short:"Heavy saturation tires the eye and competes for attention.",detail:"Highly saturated colour across large areas raises visual complexity and makes every element shout. Softening it helps the key element stand out.",principle:"Hierarchy and attention",source:"Bylinskii et al. 2017",severity:"medium",box:null,fix:{op:"saturation",amount:-.25,label:"Soften the saturation"}});
+ if(M.lap<40)F.push({title:"Edges look soft",short:"Fine details and text edges are not crisp.",detail:"Crisp edges make letterforms easier to recognise at a glance. A light sharpen restores definition without altering shapes.",principle:"Typography and legibility",source:"Beier and Larson 2010",severity:"medium",box:null,fix:{op:"sharpen",amount:.5,label:"Sharpen edges slightly"}});
+ const busy=M.cell.filter(C=>C.ed>.2&&C.std<.22).sort((a,b)=>b.ed-a.ed)[0];
+ if(busy)F.push({title:"A busy area has weak contrast",short:"Detail here is crowded and low in contrast, so it may be hard to read.",detail:"Limited working memory means crowded, low-contrast areas cost extra effort. Boosting local contrast helps people pick out what matters.",principle:"Cognitive load",source:"Sweller, van Merrienboer and Paas 1998",severity:"high",box:{x:busy.x,y:busy.y,w:1/M.N,h:1/M.N},fix:{op:"contrast",amount:.4,label:"Boost contrast in this area"}});
+ if(M.edge>.2)F.push({title:"The edges of the frame feel crowded",short:"A lot is going on, so the main message may compete with the rest.",detail:"Predicting where people look shows that importance depends on meaning as well as pop-out. A gentle vignette nudges attention toward the centre.",principle:"Hierarchy and attention",source:"Bylinskii et al. 2017",severity:"low",box:null,fix:{op:"vignette",amount:.25,label:"Add a soft focus vignette"}});
+ if(Math.abs(M.r-M.b)>38)F.push({title:"There is a colour cast",short:"The whole image leans "+(M.r>M.b?"warm":"cool")+", which can look unintended.",detail:"A cast across the whole design can fight the palette you chose. Neutralising it keeps your colours closer to what you meant.",principle:"Colour and palette",source:"Cohen-Or et al. 2006",severity:"low",box:null,fix:{op:"warmth",amount:-Math.max(-.5,Math.min(.5,(M.r-M.b)/255*1.6)),label:"Neutralise the colour cast"}});
+ const adv=[{title:"Check the main message is the clearest thing",short:"One element should win the first glance. Make sure it does.",detail:"People spot the most important item first when size, contrast and position agree. This needs a human decision, so it is noted in the report.",principle:"Hierarchy and attention",source:"Chakraborty et al. 2023",severity:"low",box:null,fix:{op:"none",amount:0,label:"Manual check"}},
+  {title:"Check spacing and alignment by eye",short:"Even gaps and shared edges make a layout feel calm and trustworthy.",detail:"Consistent spacing reduces the effort of scanning. This cannot be fixed by tone changes, so it is noted for you.",principle:"Cognitive load",source:"Sweller et al. 2019",severity:"low",box:null,fix:{op:"none",amount:0,label:"Manual check"}},
+  {title:"Check the type against the brief",short:"Familiar letter shapes and enough size keep your message readable.",detail:"Uncommon letter shapes did not slow reading in tests, but readers disliked them, so choose type that matches the audience.",principle:"Typography",source:"Beier and Larson 2013",severity:"low",box:null,fix:{op:"none",amount:0,label:"Manual check"}}];
+ while(F.length<3)F.push(adv.shift());
+ return F.slice(0,7).map((f,i)=>Object.assign({id:"f"+i},f));
+}
+/* ---------- analysis: Claude ---------- */
+const OPS=["contrast","brightness","saturation","sharpen","warmth","vignette","enhance_text","backdrop","scale_up","shift","soften","hue_shift","none"];
+const BOXOPS=["enhance_text","backdrop","scale_up","shift","soften"];
+const LIM={contrast:[-.6,.6],brightness:[-.6,.6],saturation:[-.6,.6],sharpen:[0,.8],warmth:[-.6,.6],vignette:[0,.6],enhance_text:[.2,.7],backdrop:[-.6,.6],scale_up:[.05,.35],soften:[.2,.9],hue_shift:[-.5,.5],shift:[0,0],none:[0,0]};
+function validate(list){
+ if(!Array.isArray(list))return null;const out=[];
+ list.slice(0,8).forEach((f,i)=>{if(!f||typeof f.title!=="string"||typeof f.short!=="string")return;
+  let box=null;if(f.box&&[f.box.x,f.box.y,f.box.w,f.box.h].every(v=>typeof v==="number"&&isFinite(v))){const b=f.box;const x=Math.max(0,Math.min(.98,b.x)),y=Math.max(0,Math.min(.98,b.y));box={x,y,w:Math.max(.04,Math.min(1-x,b.w)),h:Math.max(.04,Math.min(1-y,b.h))};if(box.w>.92&&box.h>.92)box=null}
+  const op=f.fix&&OPS.includes(f.fix.op)?f.fix.op:"none";const lm=LIM[op];
+  let fx={op,amount:Math.max(lm[0],Math.min(lm[1],+f.fix.amount||0)),label:String((f.fix&&f.fix.label)||"").slice(0,100),dx:Math.max(-.1,Math.min(.1,+(f.fix&&f.fix.dx)||0)),dy:Math.max(-.1,Math.min(.1,+(f.fix&&f.fix.dy)||0))};
+  const chg=String(f.change||"").slice(0,420);
+  if(op!=="none"&&BOXOPS.includes(op)&&!box)fx={op:"none",amount:0,label:"",dx:0,dy:0};
+  if(op==="shift"&&!fx.dx&&!fx.dy)fx.op="none";
+  if(op==="enhance_text"&&fx.amount<.2)fx.amount=.4;
+  if(!fx.label)fx.label=chg.slice(0,100);
+  out.push({id:"f"+i,title:f.title.slice(0,90),short:f.short.slice(0,200),detail:String(f.detail||f.short).slice(0,600),change:chg,lesson:String(f.lesson||"").slice(0,420),principle:String(f.principle||"").slice(0,60),source:String(f.source||"").slice(0,80),severity:["high","medium","low"].includes(f.severity)?f.severity:"medium",box,fix:fx})});
+ return out.length>=2?out:null;
+}
+async function claudeFindings(){
+ const M=metrics(S.base);
+ const jb=await new Promise(r=>{const s=Math.min(1,1280/Math.max(S.base.width,S.base.height));const o=document.createElement("canvas");o.width=Math.round(S.base.width*s);o.height=Math.round(S.base.height*s);o.getContext("2d").drawImage(S.base,0,0,o.width,o.height);o.toBlob(r,"image/jpeg",.82)});
+ const ROLEGUIDE={student:"Teach step by step. Name the principle, explain it in plain words, give a rule of thumb and one thing to practise. Define any jargon.",junior:"Explain the reasoning so they can justify the choice to a lead. Give the rule and typical values (sizes, ratios, spacing).",senior:"Be concise and technical. Use precise terms and numbers (contrast ratios, type scale, grid, leading). Skip basics, challenge assumptions.",free:"Frame each point as a client-ready rationale and a deliverable-quality improvement, and say how to explain it to a client.",owner:"Use plain words, no jargon. Link every point to customers noticing, trusting and acting.",market:"Focus on thumb-stopping first glance, scroll behaviour, message clarity, call to action and platform fit.",dev:"Map every point to an implementable spec: px or rem sizes, a 4/8 pt spacing scale, contrast ratios, hierarchy tokens, responsive behaviour.",edu:"Phrase each point as teachable feedback that names the principle, so it can be reused to give feedback to learners."};
+ const prompt=`You are the review engine of Review Desk, a design review tool. Review the attached design image like an expert critic. Each finding is a real, specific problem or opportunity in THIS image, with a concrete fix. When the designer ticks a finding, either the pixel edit engine applies fix.op, or an AI recreation engine redraws the design following "change". So every finding must carry an exact "change" instruction that can be carried out.
+Reviewer persona: ${T.en.roles[S.role]}. How to talk to this persona: ${ROLEGUIDE[S.role]||"Plain and helpful."}
+Design type: ${T.en.types[S.type]} (judge it by the norms and viewing context of that type). Brief from the designer, treat it as the goal and the prompt: """${S.brief.slice(0,600)}"""
+If the brief asks for something (a mood, an audience, more premium, bolder, cleaner, a goal), at least two findings must directly serve that request. Rank findings by impact, most severe first.
+Write every text field in ${LANGNAME[S.lang]}.
+Look carefully at, and cover where relevant: alignment (shared edges and axes, centre vs left, optical alignment), typography (hierarchy and scale ratio, font pairing, weight contrast, line length of about 45 to 75 characters, leading of 1.2 to 1.5, tracking, orphans, readability at small size), spacing and proximity (consistent margins, whitespace, grouping of related items), grid and balance, colour (palette size, 60-30-10, harmony, meaning), contrast (about 4.5:1 for body text, 3:1 for large text), visual hierarchy and focal point, first impression, cognitive load, call to action clarity, consistency, and fit to the brief, persona and design type.
+Use ONLY these research sources when you cite: Legge, Rubin and Luebker 1987 (contrast and reading rate); Legge, Parish, Luebker and Wurm 1990 (colour vs luminance contrast); Beier and Larson 2010 and 2013 (letter shapes, familiarity); Cohen-Or et al. 2006, O'Donovan et al. 2011, Tan et al. 2018 (colour harmony); Lindgaard et al. 2006 (50 ms first impression); Reinecke et al. 2013 and 2014 (complexity, colourfulness, preferences differ by group); Bylinskii et al. 2017 and Chakraborty et al. 2023 (importance and attention); Sweller et al. 1998 and 2019 (cognitive load); Duan et al. 2024 (UICrit); Wu et al. 2024 (UIClip). Also allowed: alignment, spacing, grid and brand-consistency principles, cited as "design fundamentals".
+Check: contrast and readability, typography, colour and palette, first impression, hierarchy and attention, cognitive load, fit with the brief, and how well it serves the persona and intent.
+Return 5 to 8 findings that are real and visible in THIS image. Refer to actual elements you can see (for example "the headline", "the date line"). Do not invent text you cannot read. Every finding must be fixable with a visible change.
+Fields: "change" = the exact edit as a designer would brief it, naming the element and measurable values (for example "Left-align the headline and body text to the same left margin at x=8% of the width, raise the headline to about 1.6 times the body size, set line spacing to 1.3"). "lesson" = 1 to 2 sentences that teach the underlying principle in the voice that suits the persona, so the reader learns something transferable.
+Use a pixel op in fix.op only when it truly does the job (tone, legibility, backdrop, softness). For typography, alignment, spacing, size, layout, hierarchy and colour-palette findings set fix.op to "none": the AI recreation engine will carry out "change".
+Edit operations for fix.op (amount ranges in brackets; box = region as fractions 0 to 1 of the image, top-left origin, required for ops marked B):
+- contrast [-0.6,0.6], brightness [-0.6,0.6], saturation [-0.6,0.6], warmth [-0.6,0.6], hue_shift [-0.5,0.5] (about 90 degrees at 0.5, use to harmonise a clashing colour area), sharpen [0,0.8], vignette [0,0.6]: global when box is null, otherwise only inside the box.
+- enhance_text B [0.2,0.7]: makes text and fine marks inside the box clearly darker or lighter against their background. Use for low-contrast headlines, captions and dates.
+- backdrop B [-0.6,0.6] (prefer magnitudes up to 0.35): darkens (negative) or lightens (positive) the background behind text inside the box without touching the text. Use for text over photos or busy fills.
+- scale_up B [0.05,0.35]: enlarges the content of the box about its centre. Use for a too-small headline, button or logo-sized key element ONLY on plain backgrounds.
+- shift B: moves the content of the box by fix.dx and fix.dy (fractions of the image, -0.1 to 0.1). Use to fix alignment or spacing ONLY on plain backgrounds.
+- soften B [0.2,0.9]: blurs the box to de-emphasise a busy or competing area and strengthen hierarchy.
+- none: carried out by the AI recreation (typography, alignment, spacing, layout, hierarchy, palette). Always fill "change".
+Never plan edits that rewrite the designer's words, redraw logos or change data. fix.label is a plain one-sentence summary of the change. Measured stats (0-1): mean brightness ${M.mean.toFixed(2)}, contrast spread ${M.std.toFixed(2)}, saturation ${M.sat.toFixed(2)}, edge density ${M.edge.toFixed(2)}.
+Return ONLY JSON: {"findings":[{"title":"","short":"one sentence naming the problem","detail":"2 to 3 sentences on why it matters for this design","change":"exact edit with values","lesson":"1 to 2 teaching sentences for the persona","principle":"","source":"","severity":"high|medium|low","box":{"x":0,"y":0,"w":0,"h":0}|null,"fix":{"op":"","amount":0,"dx":0,"dy":0,"label":""}}]}`;
+ const v=await CAP.sample.json(prompt,{images:[jb],modelTier:"complex"});
+ return validate(v&&v.findings);
+}
+/* ---------- scan ---------- */
+VIEWS.scan=function(el){
+ el.innerHTML='<div class="wrap" style="max-width:1000px"><div class="kicker">5 / 6</div><h2 class="h2">'+esc(t("scan_t"))+'</h2><p class="sub">'+esc(t("scan_s"))+'</p><div class="scanbox"><div class="imgwrap"><img alt="" id="si"><i class="scanline"></i></div><ul class="chk" id="ck"></ul></div></div>';
+ urlOf(S.base,.85).then(u=>{const i=$("#si");if(i)i.src=u});
+ const ck=$("#ck");const names=t("checks");names.forEach(n=>{const li=document.createElement("li");li.innerHTML='<i>'+ic("check")+'</i><span>'+esc(n)+'</span>';ck.appendChild(li)});
+ const lis=[...ck.children];let k=0,minDone=false,got=null,tried=false;
+ const fin=()=>{if(minDone&&got&&!tried){tried=true;S.findings=got;lis.forEach(l=>l.className="done");haptic("done");later(()=>go("review"),450)}};
+ const step=()=>{if(k>0)lis[k-1].className="done";if(k<lis.length){lis[k].className="run";k++;later(step,620)}else minDone=true;fin()};
+ step();
+ const run=async()=>{
+  if(S.findings.length){got=S.findings;fin();return}
+  let f=null;S.usedClaude=false;
+  try{await Promise.race([CAPp.sample,sleep(60000)])}catch(e){}
+  if(CAP.sample&&CAP.imgOK){try{f=await claudeFindings();if(f)S.usedClaude=true}catch(e){f=null}}
+  if(!f)f=localFindings(S.base);
+  got=f;fin()};
+ run();
+};
+/* ---------- review ---------- */
+VIEWS.review=function(el){
+ const tips={student:"Treat each point as a mini lesson. Read more to see the reasoning.",junior:"Use the reasoning to explain your choices when you share the work.",senior:"Skim the points, cross what you disagree with, and keep your intent.",free:"Tick what you would tell a client. The report is ready to attach.",owner:"Tick what helps customers notice and trust your message.",market:"Focus on the first glance. Your viewer decides in a fraction of a second.",dev:"These points map to contrast, spacing and hierarchy you can test in code.",edu:"Each point names its source, so you can use it in feedback."};
+ el.innerHTML='<div style="max-width:1100px;margin:0 auto"><div class="kicker">5 / 6</div><h2 class="h2">'+esc(t("rev_t"))+'</h2><p class="sub" style="margin-bottom:12px">'+esc(t("rev_s"))+'</p>'+(S.usedClaude?'':'<p class="note">'+esc(t("local"))+'</p>')+'<div class="tip">'+ic("spark").replace('<svg','<svg style="width:20px;height:20px;flex:none;stroke:var(--teal);fill:none;stroke-width:2"')+'<span>'+esc(tips[S.role]||"")+'</span></div><div class="rv"><div class="imgcol"><div class="imgwrap" id="iw"><img alt="Your design" id="ri"><div id="ov"></div></div></div><div><div class="cards" id="cs"></div><div class="own" style="margin-top:16px;padding:16px;border-radius:18px;border:1px dashed var(--line);background:var(--surface)"><b style="font-size:15px">'+esc(L5({en:"Add your own change",hi:"अपना बदलाव जोड़ें",es:"Añade tu propio cambio",fr:"Ajoutez votre changement",ja:"自分の変更を追加"}))+'</b><p class="note" style="margin:4px 0 10px">'+esc(L5({en:"Describe anything you want changed or created, for example: make the background navy, bigger headline, more minimal. The AI applies it with your ticked points.",hi:"जो भी बदलना या बनाना है लिखें, जैसे: बैकग्राउंड नेवी करें, हेडलाइन बड़ी करें। AI इसे आपके चुने हुए बिंदुओं के साथ लागू करेगा।",es:"Describe lo que quieres cambiar o crear, por ejemplo: fondo azul marino, titular más grande. La IA lo aplica junto con tus puntos marcados.",fr:"Décrivez ce que vous voulez changer ou créer, par exemple : fond bleu marine, titre plus grand. L'IA l'applique avec vos points cochés.",ja:"変えたいこと・作りたいことを書いてください。例：背景を紺に、見出しを大きく。AIがチェックした項目と一緒に適用します。"}))+'</p><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="ownin" type="text" maxlength="300" style="flex:1;min-width:180px;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;padding:0 14px"><button class="btn teal" id="ownadd" style="min-height:44px;padding:0 18px">'+esc(L5({en:"Add",hi:"जोड़ें",es:"Añadir",fr:"Ajouter",ja:"追加"}))+'</button></div><div id="ownlist" style="display:flex;flex-direction:column;gap:6px;margin-top:10px"></div></div></div></div><div class="sticky"><div class="st" id="st"></div><button class="btn ghost" id="all" style="min-height:44px;padding:0 16px">'+esc(t("accept_all"))+'</button><button class="btn teal" id="ap"></button></div></div>';
+ urlOf(S.base,.9).then(u=>{const i=$("#ri");if(i)i.src=u});
+ const ov=$("#ov"),cs=$("#cs");ov.style.cssText="position:absolute;inset:0";
+ S.findings.forEach((f,i)=>{
+  if(f.box){const b=document.createElement("div");b.className="box";b.id="bx"+i;b.style.cssText="left:"+f.box.x*100+"%;top:"+f.box.y*100+"%;width:"+f.box.w*100+"%;height:"+f.box.h*100+"%";ov.appendChild(b)}
+  const pn=document.createElement("button");pn.className="pin";pn.id="pn"+i;pn.textContent=i+1;pn.setAttribute("aria-label",(i+1)+". "+f.title);
+  const px=f.box?f.box.x*100:2,py=f.box?f.box.y*100:2+i*8.5;pn.style.cssText="left:"+px+"%;top:"+py+"%";
+  pn.onclick=()=>{setActive(i);const c=$("#cp"+i);c.scrollIntoView({behavior:"smooth",block:"center"});haptic("tap")};ov.appendChild(pn);
+  const c=document.createElement("article");c.className="cp";c.id="cp"+i;
+  c.innerHTML='<div class="num">'+(i+1)+'</div><div><span class="sev '+f.severity+'">'+esc(t("sev")[f.severity])+'</span><h3>'+esc(f.title)+'</h3><p>'+esc(f.short)+'</p><button class="more" aria-expanded="false" aria-controls="dt'+i+'">'+esc(t("more"))+ic("chev").replace('<svg','<svg style="width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2.4"')+'</button><div class="det" id="dt'+i+'"><div><div class="in"><div><b>'+esc(t("why"))+'</b>'+esc(f.detail)+'</div>'+((f.change||(f.fix&&f.fix.label))?'<div><b>'+esc(t("chg"))+'</b>'+esc(f.change||f.fix.label)+'</div>':'')+(f.lesson?'<div><b>'+esc(L5({en:"Learn it",hi:"सीखें",es:"Aprende",fr:"À retenir",ja:"学ぶ"}))+'</b>'+esc(f.lesson)+'</div>':'')+(f.source||f.principle?'<div class="note">'+esc(t("src"))+': '+esc([f.principle,f.source].filter(Boolean).join(", "))+'</div>':'')+'</div></div></div></div><div class="act2"><button class="dec y" aria-label="Tick" aria-pressed="false">'+ic("check")+'</button><button class="dec n" aria-label="Cross" aria-pressed="false">'+ic("x")+'</button></div>';
+  c.addEventListener("mouseenter",()=>setActive(i));
+  const mb=$(".more",c),dt=$(".det",c);mb.onclick=()=>{const o=dt.classList.toggle("open");mb.setAttribute("aria-expanded",o);mb.firstChild.textContent=o?t("less"):t("more");haptic("tap")};
+  $(".dec.y",c).onclick=()=>decide(i,"yes");$(".dec.n",c).onclick=()=>decide(i,"no");
+  cs.appendChild(c)});
+ function setActive(i){S.active=i;S.findings.forEach((f,j)=>{const c=$("#cp"+j),b=$("#bx"+j);if(c)c.classList.toggle("act",j===i);if(b)b.classList.toggle("act",j===i)})}
+ function paint(){S.findings.forEach((f,i)=>{const d=S.dec[f.id];const c=$("#cp"+i),b=$("#bx"+i),p=$("#pn"+i);[c,b,p].forEach(e=>{if(!e)return;e.classList.toggle("yes",d==="yes");e.classList.toggle("no",d==="no")});
+   $(".dec.y",c).setAttribute("aria-pressed",d==="yes");$(".dec.n",c).setAttribute("aria-pressed",d==="no")});
+  const y=S.findings.filter(f=>S.dec[f.id]==="yes").length,n=S.findings.filter(f=>S.dec[f.id]==="no").length;
+  $("#st").textContent=fmt(t("st"),{y,n,o:S.findings.length-y-n});
+  const tot=y+S.custom.length;const ap=$("#ap");ap.disabled=tot===0;ap.innerHTML=tot?esc(fmt(t("apply_n"),{n:tot}))+ic("arrow"):esc(t("pick_one"));
+  const ol=$("#ownlist");ol.innerHTML="";S.custom.forEach((c,k)=>{const r=document.createElement("div");r.style.cssText="display:flex;gap:8px;align-items:center;padding:8px 12px;border-radius:12px;background:color-mix(in srgb,var(--teal-s) 10%,var(--surface));font-size:14px";const s=document.createElement("span");s.style.flex="1";s.textContent=c.detail;const x=document.createElement("button");x.type="button";x.textContent="×";x.setAttribute("aria-label","Remove");x.style.cssText="border:0;background:none;color:inherit;font-size:20px;cursor:pointer;min-width:32px;min-height:32px";x.onclick=()=>{S.custom.splice(k,1);paint()};r.appendChild(s);r.appendChild(x);ol.appendChild(r)})}
+ const addOwn=()=>{const inp=$("#ownin"),v=inp.value.trim();if(!v)return;S.custom.push(mkOwn(v));inp.value="";haptic("yes");paint()};
+ $("#ownadd").onclick=addOwn;$("#ownin").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();addOwn()}});
+ function decide(i,v){const f=S.findings[i];const was=S.dec[f.id];S.dec[f.id]=was===v?undefined:v;const c=$("#cp"+i);
+  c.classList.remove("bump","shake");void c.offsetWidth;if(S.dec[f.id])c.classList.add(v==="yes"?"bump":"shake");haptic(S.dec[f.id]?v:"tap");paint();setActive(i)}
+ $("#all").onclick=()=>{S.findings.forEach(f=>{S.dec[f.id]="yes"});haptic("yes");paint()};
+ $("#ap").onclick=()=>go("apply");
+ paint();
+};
+/* ---------- apply engine ---------- */
+const lum=(r,g,b)=>.299*r+.587*g+.114*b;
+function maskFor(w,h,box){
+ if(!box)return null;const m=new Float32Array(w*h);const x0=box.x*w,y0=box.y*h,x1=(box.x+box.w)*w,y1=(box.y+box.h)*h;const fx=Math.max(3,box.w*w*.14),fy=Math.max(3,box.h*h*.2);
+ const ss=(a)=>a<=0?0:a>=1?1:a*a*(3-2*a);
+ for(let y=0;y<h;y++){const wy=ss(Math.min((y-y0)/fy,(y1-y)/fy));for(let x=0;x<w;x++){m[y*w+x]=Math.min(wy,ss(Math.min((x-x0)/fx,(x1-x)/fx)))}}
+ return m}
+function ringBg(d,w,h,box){
+ const x0=Math.max(0,Math.round(box.x*w)),y0=Math.max(0,Math.round(box.y*h)),x1=Math.min(w-1,Math.round((box.x+box.w)*w)),y1=Math.min(h-1,Math.round((box.y+box.h)*h));
+ let r=0,g=0,b=0,n=0;const st=Math.max(1,Math.floor(Math.max(x1-x0,y1-y0)/160));
+ const add=(x,y)=>{const i=(y*w+x)*4;r+=d[i];g+=d[i+1];b+=d[i+2];n++};
+ for(let x=x0;x<=x1;x+=st){add(x,y0);add(x,y1)}for(let y=y0;y<=y1;y+=st){add(x0,y);add(x1,y)}
+ return[r/n,g/n,b/n]}
+function rgb2hsl(r,g,b){r/=255;g/=255;b/=255;const mx=Math.max(r,g,b),mn=Math.min(r,g,b);let h=0,s=0;const l=(mx+mn)/2;if(mx!==mn){const dd=mx-mn;s=l>.5?dd/(2-mx-mn):dd/(mx+mn);h=mx===r?(g-b)/dd+(g<b?6:0):mx===g?(b-r)/dd+2:(r-g)/dd+4;h/=6}return[h,s,l]}
+function hsl2rgb(h,s,l){const f=(p,q,t)=>{if(t<0)t+=1;if(t>1)t-=1;return t<1/6?p+(q-p)*6*t:t<.5?q:t<2/3?p+(q-p)*(2/3-t)*6:p};if(!s){const v=l*255;return[v,v,v]}const q=l<.5?l*(1+s):l+s-l*s,p=2*l-q;return[f(p,q,h+1/3)*255,f(p,q,h)*255,f(p,q,h-1/3)*255]}
+function blurRegion(d,w,h,box,rad,mk){
+ const x0=Math.max(0,Math.floor(box.x*w)),y0=Math.max(0,Math.floor(box.y*h)),x1=Math.min(w,Math.ceil((box.x+box.w)*w)),y1=Math.min(h,Math.ceil((box.y+box.h)*h));
+ const bw=x1-x0,bh=y1-y0;if(bw<3||bh<3)return;
+ let A=new Float32Array(bw*bh*3),B=new Float32Array(bw*bh*3);
+ for(let y=0;y<bh;y++)for(let x=0;x<bw;x++){const i=((y0+y)*w+x0+x)*4,j=(y*bw+x)*3;A[j]=d[i];A[j+1]=d[i+1];A[j+2]=d[i+2]}
+ const pass=(S1,D1,horiz)=>{const len=horiz?bw:bh,lines=horiz?bh:bw;
+  for(let ln=0;ln<lines;ln++)for(let c=0;c<3;c++){const idx=(k)=>horiz?(ln*bw+k)*3+c:(k*bw+ln)*3+c;let sum=0;
+   for(let k=-rad;k<=rad;k++)sum+=S1[idx(Math.min(len-1,Math.max(0,k)))];
+   for(let k=0;k<len;k++){D1[idx(k)]=sum/(2*rad+1);sum+=S1[idx(Math.min(len-1,k+rad+1))]-S1[idx(Math.max(0,k-rad))]}}};
+ pass(A,B,true);pass(B,A,false);pass(A,B,true);pass(B,A,false);
+ for(let y=0;y<bh;y++)for(let x=0;x<bw;x++){const p=(y0+y)*w+x0+x,i=p*4,j=(y*bw+x)*3,wt=mk?mk[p]:1;d[i]+=(A[j]-d[i])*wt;d[i+1]+=(A[j+1]-d[i+1])*wt;d[i+2]+=(A[j+2]-d[i+2])*wt}}
+function pixelOp(d,w,h,f){
+ const a=f.amount,bx=f.box,mk=maskFor(w,h,bx);
+ if(f.op==="sharpen"){const cp=new Uint8ClampedArray(d);const k=a*1.6;
+  for(let yy=1;yy<h-1;yy++)for(let xx=1;xx<w-1;xx++){const p=yy*w+xx,wt=mk?mk[p]:1;if(wt<.01)continue;const i=p*4;
+   for(let c=0;c<3;c++){const bl=(cp[i+c-4]+cp[i+c+4]+cp[i+c-w*4]+cp[i+c+w*4]+cp[i+c])/5;d[i+c]=cp[i+c]+(cp[i+c]-bl)*k*wt}}
+  return}
+ if(f.op==="soften"){blurRegion(d,w,h,bx,Math.round(2+a*11),mk);return}
+ const bg=(f.op==="enhance_text"||f.op==="backdrop")&&bx?ringBg(d,w,h,bx):null;const Lb=bg?lum(bg[0],bg[1],bg[2]):0;
+ const cx=bx?(bx.x+bx.w/2)*w:w/2,cy=bx?(bx.y+bx.h/2)*h:h/2,rad=Math.hypot(w,h)/2;
+ for(let p=0,i=0;p<w*h;p++,i+=4){const wt=mk?mk[p]:1;if(wt<.005)continue;let r=d[i],g=d[i+1],bl=d[i+2];
+  if(f.op==="contrast"){const k=1+a*1.1;r=(r-128)*k+128;g=(g-128)*k+128;bl=(bl-128)*k+128}
+  else if(f.op==="brightness"){const s=a*70;r+=s;g+=s;bl+=s}
+  else if(f.op==="saturation"){const l=lum(r,g,bl),k=1+a*1.4;r=l+(r-l)*k;g=l+(g-l)*k;bl=l+(bl-l)*k}
+  else if(f.op==="warmth"){r+=a*30;bl-=a*30}
+  else if(f.op==="vignette"){const px=p%w,py=(p/w)|0;const dd=Math.hypot(px-cx,py-cy)/rad;const v=1-a*Math.pow(Math.max(0,dd-.25)/.75,1.6)*1.1;r*=v;g*=v;bl*=v}
+  else if(f.op==="enhance_text"){const df=lum(r,g,bl)-Lb,ad=Math.abs(df);if(ad>10){const s=Math.min(1,ad/70)*a*1.15,tg=df>0?255:0;r+=(tg-r)*s;g+=(tg-g)*s;bl+=(tg-bl)*s}}
+  else if(f.op==="backdrop"){const ad=Math.abs(lum(r,g,bl)-Lb),k=Math.max(0,1-ad/55),s=a*95*k;r+=s;g+=s;bl+=s}
+  else if(f.op==="hue_shift"){const q=rgb2hsl(r,g,bl);const o=hsl2rgb((q[0]+a*.5+1)%1,q[1],q[2]);r=o[0];g=o[1];bl=o[2]}
+  d[i]=d[i]+(r-d[i])*wt;d[i+1]=d[i+1]+(g-d[i+1])*wt;d[i+2]=d[i+2]+(bl-d[i+2])*wt}}
+function geoOp(x,w,h,f){
+ const b=f.box,bx=Math.max(0,Math.round(b.x*w)),by=Math.max(0,Math.round(b.y*h)),bw=Math.max(2,Math.min(w-bx,Math.round(b.w*w))),bh=Math.max(2,Math.min(h-by,Math.round(b.h*h)));
+ const full=x.getImageData(0,0,w,h).data;const bg=ringBg(full,w,h,b);
+ const tmp=document.createElement("canvas");tmp.width=bw;tmp.height=bh;tmp.getContext("2d").drawImage(x.canvas,bx,by,bw,bh,0,0,bw,bh);
+ x.save();x.fillStyle="rgb("+bg.map(Math.round).join(",")+")";x.fillRect(bx,by,bw,bh);
+ if(f.op==="scale_up"){const s=1+f.amount,nw=bw*s,nh=bh*s;x.drawImage(tmp,bx+bw/2-nw/2,by+bh/2-nh/2,nw,nh)}
+ else x.drawImage(tmp,bx+f.dx*w,by+f.dy*h);
+ x.restore()}
+function applyFixes(src,fixes){
+ const w=src.width,h=src.height;const out=document.createElement("canvas");out.width=w;out.height=h;const x=out.getContext("2d");x.drawImage(src,0,0);
+ fixes.forEach(f=>{
+  if(f.op==="none")return;
+  if(f.op==="scale_up"||f.op==="shift"){if(f.box)geoOp(x,w,h,f);return}
+  const img=x.getImageData(0,0,w,h);pixelOp(img.data,w,h,f);x.putImageData(img,0,0)});
+ return out}
+
+/* ---------- AI recreation ---------- */
+const FONTSET="Georgia, 'Times New Roman', Arial, Helvetica, Verdana, 'Trebuchet MS', 'Courier New', Impact";
+function svgToCanvas(svgText,W,H,base,jw,jh,under){
+ return new Promise((resolve,reject)=>{
+  const doc=new DOMParser().parseFromString(svgText,"image/svg+xml");
+  const root=doc.documentElement;
+  if(!root||root.nodeName.toLowerCase()!=="svg"||doc.querySelector("parsererror"))return reject(new Error("svg parse"));
+  root.querySelectorAll("script,foreignObject,iframe,audio,video,use").forEach(n=>n.remove());
+  root.querySelectorAll("*").forEach(n=>{[...n.attributes].forEach(a=>{const nm=a.name.toLowerCase(),v=a.value;
+    if(nm.startsWith("on"))n.removeAttribute(a.name);
+    else if((nm==="href"||nm==="xlink:href")&&!/^data:image\//i.test(v)&&!n.hasAttribute("data-crop"))n.removeAttribute(a.name);
+    else if(/url\(\s*['"]?https?:/i.test(v))n.removeAttribute(a.name)});
+   if(n.nodeName.toLowerCase()==="style")n.textContent=n.textContent.replace(/@import[^;]*;?/g,"").replace(/url\(\s*['"]?https?:[^)]*\)/g,"none")});
+  let n=0;const kx=base.width/jw,ky=base.height/jh;
+  root.querySelectorAll("image[data-crop]").forEach(im=>{
+   const c=String(im.getAttribute("data-crop")).trim().split(/[\s,]+/).map(Number);im.removeAttribute("data-crop");
+   if(c.length<4||c.some(v=>!isFinite(v)||v<0)){im.remove();return}
+   let [cx,cy,cw,ch]=c;cx=Math.min(jw-2,cx);cy=Math.min(jh-2,cy);cw=Math.max(2,Math.min(jw-cx,cw));ch=Math.max(2,Math.min(jh-cy,ch));
+   const k=document.createElement("canvas");k.width=Math.max(2,Math.round(cw*kx));k.height=Math.max(2,Math.round(ch*ky));
+   k.getContext("2d").drawImage(base,cx*kx,cy*ky,cw*kx,ch*ky,0,0,k.width,k.height);
+   const u=k.toDataURL("image/png");im.setAttribute("href",u);im.setAttribute("preserveAspectRatio","none");n++});
+  root.setAttribute("xmlns","http://www.w3.org/2000/svg");root.setAttribute("width",W);root.setAttribute("height",H);
+  if(!root.getAttribute("viewBox"))root.setAttribute("viewBox","0 0 "+jw+" "+jh);
+  else root.setAttribute("viewBox","0 0 "+jw+" "+jh);
+  const blob=new Blob([new XMLSerializer().serializeToString(root)],{type:"image/svg+xml;charset=utf-8"});
+  const url=URL.createObjectURL(blob),img=new Image();
+  img.onload=()=>{try{const o=document.createElement("canvas");o.width=W;o.height=H;const x=o.getContext("2d");if(under)x.drawImage(under,0,0,W,H);else{x.fillStyle="#fff";x.fillRect(0,0,W,H)}x.drawImage(img,0,0,W,H);URL.revokeObjectURL(url);resolve(o)}catch(e){reject(e)}};
+  img.onerror=()=>{URL.revokeObjectURL(url);reject(new Error("svg render"))};img.src=url})}
+async function recreateDesign(accepted){
+ const cap=await Promise.race([CAPp.sample,sleep(60000).then(()=>null)]);
+ if(!cap)throw new Error("no ai");
+ const b=S.base,s0=Math.min(1,1280/Math.max(b.width,b.height));const jw=Math.round(b.width*s0),jh=Math.round(b.height*s0);
+ const o=document.createElement("canvas");o.width=jw;o.height=jh;o.getContext("2d").drawImage(b,0,0,jw,jh);
+ const jb=await new Promise(r=>o.toBlob(r,"image/jpeg",.85));
+ const list=accepted.map((f,i)=>(i+1)+". "+(f.own?"[OWN REQUEST] ":"")+f.title+" | "+(f.change||f.fix&&f.fix.label||"")+" | "+f.detail+(f.box?" | region (px of the image): x "+Math.round(f.box.x*jw)+", y "+Math.round(f.box.y*jh)+", w "+Math.round(f.box.w*jw)+", h "+Math.round(f.box.h*jh):"")).join("\n");
+ if(window.RD_IMAGE_EDIT){
+  const chg=accepted.map((f,i)=>(i+1)+". "+(f.own?"(designer's own request) ":"")+(f.change||(f.fix&&f.fix.label)||f.title)).join("\n");
+  const ip="Edit this design ("+T.en.types[S.type]+"). Produce an improved version with ONLY the changes listed below applied, and keep everything else as close to the original as possible: the same overall layout, the same photos and people, the same logos and emblems, the same colours unless a change says otherwise, and the exact same wording and spelling of every piece of text (do not invent, drop or reword text).\nChanges to apply (make each one clearly visible):\n"+chg+"\nDesigner's brief: "+S.brief.slice(0,400)+"\nDesign rules to follow while applying them: align related items to one shared edge or axis with equal outer margins; use a clear type size scale with strong weight contrast, line spacing 1.2 to 1.5 and body text contrast of at least 4.5:1; keep a small, harmonious palette; keep related items closer together than unrelated ones.";
+  return window.RD_IMAGE_EDIT(b,ip,accepted.map(f=>(f.own?"(own request) ":"")+(f.change||(f.fix&&f.fix.label)||f.title)))}
+ const prompt=`You are the recreation engine of Review Desk. The attached image is a design that is ${jw} by ${jh} pixels. Recreate this design as one SVG, with ONLY the designer's accepted changes applied. Everything else must stay as close to the original as you can: layout, positions, sizes, colours, text and hierarchy.
+Design type: ${T.en.types[S.type]}. Brief: """${S.brief.slice(0,500)}"""
+Accepted changes (apply all of them fully, in a clearly visible way, and none beyond them):
+${list}
+How to apply them well: for alignment, snap related elements to one shared left edge or centre axis and keep equal outer margins. For typography, build a clear scale (headline about 1.5 to 2.5 times body size), use strong weight contrast, line spacing 1.2 to 1.5, line length about 45 to 75 characters, and keep body text contrast at least 4.5:1. For spacing, keep related items closer than unrelated ones and use a consistent spacing step. For colour, keep a small palette and a clear accent. Items marked [OWN REQUEST] are the designer's own instructions: follow them exactly, including adding, removing or restyling shapes, colours, backgrounds and layout; text may be added or changed only if that request explicitly says so.
+SVG rules:
+- Root: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${jw} ${jh}">. Use only these pixel coordinates.
+- Reproduce every piece of text word for word, including names, numbers, dates, prices and contact details. Never add, remove, translate or reword text. Text is for you to restyle only where an accepted change says so (colour, size, weight, position, spacing).
+- Use text elements with font-family from this list only: ${FONTSET}. Pick the closest to the original. Wrap long text into several lines with separate text or tspan elements and explicit x and y.
+- Photos, logos, icons, illustrations, QR codes, charts and any artwork you cannot draw faithfully: place them with <image data-crop="X Y W H" x="" y="" width="" height=""/> where X Y W H is the rectangle of the ORIGINAL image in pixels that holds that artwork, and x y width height is where it goes in your SVG. Use the same rectangle for both unless an accepted change moves or resizes it. Never put text inside a crop's rectangle unless the original already has that text baked into the photo. If text sits on a photo, take the crop of the photo and cover the old text area with a shape of a matching colour or gradient before drawing the new text, or crop only the part without text.
+- Backgrounds, panels, buttons, lines and simple shapes: draw them with rect, circle, path, and linearGradient.
+- No script, no foreignObject, no external links, no CSS imports.
+Keep the SVG compact (short paths, no comments, no repeated gradients, round numbers to whole pixels) so it is never cut off. Return ONLY the complete SVG, nothing else.`;
+ const t0=Date.now();let lastErr=null;
+ for(let a=0;a<2;a++){
+  try{
+   const r=await cap(prompt,{images:[jb],modelTier:"complex",cache:false});
+   const txt=String(r&&r.text||"");const i=txt.indexOf("<svg"),j=txt.lastIndexOf("</svg>");
+   if(r.truncated||i<0||j<0)throw new Error("incomplete");
+   const svg1=txt.slice(i,j+6);
+   const c1=await svgToCanvas(svg1,b.width,b.height,b,jw,jh);
+   /* pass 2: Claude compares its own result with the original and fixes mistakes */
+   if(Date.now()-t0<100000){
+    try{
+     const o2=document.createElement("canvas");o2.width=jw;o2.height=jh;o2.getContext("2d").drawImage(c1,0,0,jw,jh);
+     const rb=await new Promise(rs=>o2.toBlob(rs,"image/jpeg",.85));
+     const p2=`You are the quality checker of Review Desk's recreation engine. Image 1 is the ORIGINAL design (${jw} by ${jh} px). Image 2 is the first recreation, rendered from the SVG below. The recreation must equal the original except for these accepted changes:
+${list}
+Compare the two images carefully. Fix every mistake in the SVG: missing, misplaced, cropped or overlapping elements, wrong or missing text (every word must match the original exactly, unless an accepted change says otherwise), wrong colours or sizes, lost photos or logos (re-add them with <image data-crop="X Y W H" .../> from the ORIGINAL), text that is unreadable, and any accepted change that is not clearly visible yet. Keep the same SVG rules: root <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${jw} ${jh}">, fonts only from: ${FONTSET}, no script, no foreignObject, no external links. Return ONLY the complete corrected SVG.
+Current SVG:
+${svg1}`;
+     const r2=await cap(p2,{images:[jb,rb],modelTier:"complex",cache:false});
+     const t2=String(r2&&r2.text||""),i2=t2.indexOf("<svg"),j2=t2.lastIndexOf("</svg>");
+     if(!r2.truncated&&i2>=0&&j2>=0)return await svgToCanvas(t2.slice(i2,j2+6),b.width,b.height,b,jw,jh)
+    }catch(e2){console.warn("rd-pass2",e2&&e2.message)}
+   }
+   return c1
+  }catch(e){lastErr=e;if(e&&(e.code==="not_granted"||e.code==="rate_limited"))throw e;if(e&&e.message==="incomplete")break;if(Date.now()-t0>70000)break}
+ }
+ /* fallback: patch mode. Keep the original pixels and let Claude draw only the changed parts on top. */
+ try{
+  const pp=`You are the patch engine of Review Desk. The attached image is a design that is ${jw} by ${jh} pixels. Your SVG will be drawn ON TOP of the original image, so everything you leave out stays exactly as it is. Apply ONLY these accepted changes:
+${list}
+Design type: ${T.en.types[S.type]}. Brief: """${S.brief.slice(0,400)}"""
+Output an SVG overlay with root <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${jw} ${jh}"> and a transparent background. For each part that changes: first draw a filled shape (rect, path or gradient) in the surrounding background colour that fully hides the old content of that area, then draw the new version on top (text word for word with the same wording, restyled or repositioned; shapes; colours; moved or resized photos and logos with <image data-crop="X Y W H" x="" y="" width="" height=""/> where X Y W H is the rectangle of the ORIGINAL image to cut out). Do not repeat parts that do not change. Make every accepted change clearly visible. For alignment, snap related items to one shared edge or axis. For typography, use a clear size scale, strong weight contrast, line spacing 1.2 to 1.5 and body contrast of at least 4.5:1. Fonts only from: ${FONTSET}. No script, no foreignObject, no external links. Keep the SVG compact. Items marked [OWN REQUEST] follow the designer's words exactly; text may be changed only if a request says so.
+Return ONLY the SVG.`;
+  const rp=await cap(pp,{images:[jb],modelTier:"complex",cache:false});
+  const tp=String(rp&&rp.text||""),ip=tp.indexOf("<svg"),jp=tp.lastIndexOf("</svg>");
+  if(rp.truncated||ip<0||jp<0)throw new Error("incomplete");
+  return await svgToCanvas(tp.slice(ip,jp+6),b.width,b.height,b,jw,jh,b)
+ }catch(e3){if(e3&&(e3.code==="not_granted"||e3.code==="rate_limited"))throw e3;lastErr=lastErr||e3}
+ throw lastErr||new Error("ai")}
+function diffCanvas(a,b){
+ const w=a.width,h=a.height;const o=document.createElement("canvas");o.width=w;o.height=h;const x=o.getContext("2d");
+ const A=a.getContext("2d").getImageData(0,0,w,h),B=b.getContext("2d").getImageData(0,0,w,h);const O=x.createImageData(w,h);
+ const bw=Math.max(8,Math.round(w/90));
+ for(let y=0;y<h;y++)for(let xx=0;xx<w;xx++){const i=(y*w+xx)*4;
+  const d=(Math.abs(A.data[i]-B.data[i])+Math.abs(A.data[i+1]-B.data[i+1])+Math.abs(A.data[i+2]-B.data[i+2]))/3;
+  const g=B.data[i]*.3+B.data[i+1]*.59+B.data[i+2]*.11,dim=g*.35+150*.65;
+  if(d>26){O.data[i]=228;O.data[i+1]=87;O.data[i+2]=46;O.data[i+3]=255;const t=Math.min(1,d/90);O.data[i]=Math.round(B.data[i]*(1-.55*t)+228*.55*t);O.data[i+1]=Math.round(B.data[i+1]*(1-.55*t)+87*.55*t);O.data[i+2]=Math.round(B.data[i+2]*(1-.55*t)+46*.55*t)}
+  else{O.data[i]=O.data[i+1]=O.data[i+2]=dim;O.data[i+3]=255}}
+ x.putImageData(O,0,0);return o}
+/* ---------- apply screen ---------- */
+VIEWS.apply=function(el){
+ el.innerHTML='<div class="applybox"><div class="mark" style="margin:0 auto;width:72px;height:72px">'+LOGO+'</div><h2 class="h2" style="margin:0">'+esc(t("app_t"))+'</h2><div class="bar" role="progressbar"><b id="pb"></b></div><div class="steps" id="sp"></div></div>';
+ const st=t("app_steps");$("#sp").innerHTML=st.map(s=>"<div>"+esc(s)+"</div>").join("");const rows=[...$("#sp").children];
+ const pb=$("#pb");let i=0;
+ const ticked=S.findings.filter(f=>S.dec[f.id]==="yes");
+ const accepted=ticked.concat(S.custom||[]);
+ const fixes=ticked.filter(f=>f.fix&&f.fix.op!=="none").map(f=>Object.assign({},f.fix,{box:f.box}));
+ S.px=null;S.ai=null;S.aiErr=null;
+ try{S.px=fixes.length?applyFixes(S.base,fixes):S.base}catch(e){S.px=S.base}
+ const aiP=accepted.length?Promise.race([recreateDesign(accepted),sleep(280000).then(()=>{throw new Error("timeout")})]).then(c=>{S.ai=c}).catch(e=>{S.aiErr=e;console.warn("rd-ai",e&&e.message)}):Promise.resolve();
+ const fin=async()=>{pb.style.width="96%";await aiP;pb.style.width="100%";
+   S.mode=S.ai?"ai":"px";S.after=S.ai||S.px;S.changed=accepted.length>0;
+   S.beforeUrl=await urlOf(S.base,.92);S.pxUrl=await urlOf(S.px,.92);S.aiUrl=S.ai?await urlOf(S.ai,.92):null;S.afterUrl=S.aiUrl||S.pxUrl;go("result")};
+ const adv=()=>{if(i>0)rows[i-1].classList.add("on");if(i<rows.length-1){rows[i].classList.add("on");pb.style.width=((i+1)/rows.length*80)+"%";i++;later(adv,900)}else{rows[i].classList.add("on");later(fin,300)}};
+ later(adv,150);
+};
+/* ---------- result ---------- */
+function dlOrder(){let o=["png","jpg","pdf"];if(PRINT.includes(S.type))o=["pdf","png","jpg"];else if(PIXEL.includes(S.type))o=["png","pdf","jpg"];else o=["jpg","png","pdf"];return o}
+VIEWS.result=function(el){
+ const o=dlOrder();const meta={png:["PNG","Lossless, sharp edges"],jpg:["JPG","Small, easy to share"],pdf:["PDF","Print and send"]};
+ el.innerHTML='<div style="max-width:900px;margin:0 auto"><div class="great"><div class="kicker">6 / 6</div><h2 class="h2">'+esc(t("res_t"))+'</h2><p class="sub" style="margin:0 auto">'+esc(t("res_s"))+'</p></div><div class="rtools"><div class="seg" id="tabs" role="group"><button data-m="ai" aria-pressed="'+(S.mode==="ai")+'"'+(S.aiUrl?'':' disabled')+'>'+esc(t("tab_ai"))+'</button><button data-m="px" aria-pressed="'+(S.mode==="px")+'">'+esc(t("tab_px"))+'</button></div><button class="btn ghost sm" id="df">'+esc(t("show_diff"))+'</button></div><div class="cmp" id="cm" style="--p:50%"><img alt="'+esc(t("before"))+'" src="'+S.beforeUrl+'" id="cb"><div class="aft"><img id="ai_" alt="'+esc(t("after"))+'" src="'+S.afterUrl+'"></div><span class="tag l">'+esc(t("before"))+'</span><span class="tag r">'+esc(t("after"))+'</span><input type="range" min="0" max="100" value="50" id="rg" aria-label="'+esc(t("before"))+' / '+esc(t("after"))+'"><div class="hd"></div></div><p class="note" id="rn" style="margin:10px 2px 0">'+esc(!S.changed?t("nochg"):S.mode==="ai"?t("ai_note"):(S.aiErr?t("ai_fail")+" ["+String(S.aiErr.code||S.aiErr.message||"").slice(0,40)+"] ":"")+t("note"))+'</p><h3 style="margin:28px 0 4px;font-size:26px">'+esc(t("dl_t"))+'</h3><div class="dlgrid" id="dg"></div><div class="report">'+ic("file").replace('<svg','<svg style="width:34px;height:34px;stroke:var(--orange);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round"')+'<div><h3 style="font-size:22px">'+esc(t("rep_t"))+'</h3><p class="note" style="margin:2px 0 0">'+esc(t("rep_s"))+'</p></div><button class="btn" id="rb">'+ic("dl")+esc(t("dl_rep"))+'</button></div><div style="margin-top:24px;padding:18px;border-radius:18px;border:1px solid var(--line);background:var(--surface)"><h3 style="font-size:22px;margin:0 0 4px">'+esc(L5({en:"Want it different? Ask for a new version",hi:"कुछ और चाहिए? नया वर्ज़न माँगें",es:"¿Quieres algo distinto? Pide una nueva versión",fr:"Autre chose ? Demandez une nouvelle version",ja:"違うものが欲しい？新しいバージョンを依頼"}))+'</h3><p class="note" style="margin:0 0 10px">'+esc(L5({en:"Write what to change or create. It is added to your ticked points and the design is recreated.",hi:"क्या बदलना या बनाना है लिखें। यह आपके चुने बिंदुओं में जुड़कर डिज़ाइन फिर से बनेगा।",es:"Escribe qué cambiar o crear. Se suma a tus puntos marcados y el diseño se recrea.",fr:"Écrivez quoi changer ou créer. C'est ajouté à vos points cochés et le design est recréé.",ja:"変更・作成したい内容を書いてください。チェック項目に加えてデザインを再作成します。"}))+'</p><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="rfin" type="text" maxlength="300" style="flex:1;min-width:180px;min-height:46px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;padding:0 14px"><button class="btn teal" id="rfgo" style="min-height:46px;padding:0 20px">'+esc(L5({en:"Recreate",hi:"फिर बनाएँ",es:"Recrear",fr:"Recréer",ja:"再作成"}))+'</button></div></div><div class="nav" style="justify-content:center;margin-top:30px"><button class="btn ghost" id="ag">'+esc(t("again"))+'</button></div></div>';
+ const cm=$("#cm"),rg=$("#rg");
+ let showDiff=false;const diffUrls={};
+ const refreshAfter=async()=>{const img=$("#ai_");let u=S.mode==="ai"?S.aiUrl:S.pxUrl;
+  if(showDiff){if(!diffUrls[S.mode])diffUrls[S.mode]=await urlOf(diffCanvas(S.base,S.after),.9);u=diffUrls[S.mode]}
+  img.src=u;$("#rn").textContent=!S.changed?t("nochg"):(S.mode==="ai"?t("ai_note"):(S.aiErr?t("ai_fail")+" ["+String(S.aiErr.code||S.aiErr.message||"").slice(0,40)+"] ":"")+t("note"))};
+ $("#tabs").querySelectorAll("button").forEach(b=>b.onclick=()=>{if(b.disabled)return;S.mode=b.dataset.m;S.after=S.mode==="ai"?S.ai:S.px;$("#tabs").querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",String(x===b)));haptic("tap");refreshAfter()});
+ $("#df").onclick=()=>{showDiff=!showDiff;$("#df").textContent=t(showDiff?"hide_diff":"show_diff");haptic("tap");refreshAfter()};
+ const setP=(v)=>{cm.style.setProperty("--p",v+"%");rg.value=v};
+ let drag=false;const fromEv=(e)=>{const r=cm.getBoundingClientRect();setP(Math.max(0,Math.min(100,(e.clientX-r.left)/r.width*100)))};
+ cm.addEventListener("pointerdown",e=>{drag=true;try{cm.setPointerCapture(e.pointerId)}catch(_){ }fromEv(e)});
+ cm.addEventListener("pointermove",e=>{if(drag)fromEv(e)});cm.addEventListener("pointerup",()=>{drag=false;haptic("tap")});
+ rg.oninput=()=>setP(+rg.value);
+ // intro nudge
+ if(!matchMedia("(prefers-reduced-motion:reduce)").matches){let p=50,dir=-1,n=0;const iv=setInterval(()=>{p+=dir*1.6;if(p<35)dir=1;if(p>65)dir=-1;setP(p);if(++n>60){clearInterval(iv);setP(50)}},16)}
+ const dg=$("#dg");o.forEach((k,i)=>{const b=document.createElement("button");b.className="dl"+(i===0?" best":"");b.innerHTML=(i===0?'<span class="badge">'+esc(t("best"))+'</span>':'')+ic("dl")+'<span><b>'+meta[k][0]+'</b><small>'+meta[k][1]+'</small></span>';b.onclick=()=>exportDesign(k,b);dg.appendChild(b)});
+ $("#rb").onclick=()=>exportReport($("#rb"));
+ $("#ag").onclick=()=>{S.base=null;S.file=null;S.findings=[];S.dec={};S.after=null;S.custom=[];go("upload")};
+ const rfgo=async()=>{const inp=$("#rfin"),v=inp.value.trim(),btn=$("#rfgo");if(!v||btn.disabled)return;
+  btn.disabled=true;const old=btn.textContent;btn.textContent=L5({en:"Recreating…",hi:"बन रहा है…",es:"Recreando…",fr:"Recréation…",ja:"再作成中…"});toast(L5({en:"Recreating your design. This can take a minute.",hi:"डिज़ाइन फिर बन रहा है, एक मिनट लग सकता है।",es:"Recreando tu diseño. Puede tardar un minuto.",fr:"Recréation en cours, jusqu'à une minute.",ja:"再作成中です。1分ほどかかります。"}));
+  try{const all=S.findings.filter(f=>S.dec[f.id]==="yes").concat(S.custom,[mkOwn(v)]);
+   const c=await Promise.race([recreateDesign(all),sleep(280000).then(()=>{throw new Error("timeout")})]);
+   S.custom.push(all[all.length-1]);S.ai=c;S.aiUrl=await urlOf(c,.92);S.mode="ai";S.after=c;S.changed=true;S.aiErr=null;delete diffUrls.ai;
+   const tb=$("#tabs").querySelectorAll("button");tb.forEach(x=>{if(x.dataset.m==="ai")x.disabled=false;x.setAttribute("aria-pressed",String(x.dataset.m==="ai"))});
+   inp.value="";showDiff=false;$("#df").textContent=t("show_diff");refreshAfter();haptic("done");toast(L5({en:"New version ready",hi:"नया वर्ज़न तैयार",es:"Nueva versión lista",fr:"Nouvelle version prête",ja:"新バージョンができました"}))
+  }catch(e){console.warn("rd-refine",e&&e.message);toast(L5({en:"Could not recreate this time. Try a simpler request.",hi:"इस बार नहीं बन पाया। आसान अनुरोध आज़माएँ।",es:"No se pudo recrear. Prueba una petición más simple.",fr:"Échec de la recréation. Essayez plus simple.",ja:"再作成できませんでした。もっと簡単な依頼を試してください。"}))}
+  btn.disabled=false;btn.textContent=old};
+ $("#rfgo").onclick=rfgo;$("#rfin").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();rfgo()}});
+ later(()=>{confetti();haptic("done")},350);
+};
+/* ---------- confetti ---------- */
+function confetti(){
+ if(matchMedia("(prefers-reduced-motion:reduce)").matches)return;
+ const c=$("#conf"),x=c.getContext("2d");const dpr=Math.min(2,devicePixelRatio||1);c.width=innerWidth*dpr;c.height=innerHeight*dpr;x.scale(dpr,dpr);
+ const cols=["#12A08A","#E4572E","#7B4FD6","#2F6FDE","#D6458C","#E8832A","#4C9A2A"];const N=150,ps=[];
+ for(let i=0;i<N;i++){const side=i%2;ps.push({x:side?innerWidth+10:-10,y:innerHeight*.75,vx:(side?-1:1)*(4+Math.random()*9),vy:-(9+Math.random()*12),r:Math.random()*6.28,vr:(Math.random()-.5)*.4,w:6+Math.random()*7,h:4+Math.random()*6,c:cols[i%cols.length]})}
+ let f=0;const run=()=>{x.clearRect(0,0,innerWidth,innerHeight);f++;ps.forEach(p=>{p.vy+=.34;p.vx*=.992;p.x+=p.vx;p.y+=p.vy;p.r+=p.vr;x.save();x.translate(p.x,p.y);x.rotate(p.r);x.globalAlpha=Math.max(0,1-f/200);x.fillStyle=p.c;x.fillRect(-p.w/2,-p.h/2,p.w,p.h);x.restore()});
+  if(f<210)requestAnimationFrame(run);else x.clearRect(0,0,innerWidth,innerHeight)};run()}
+/* ---------- export ---------- */
+const canBlob=(c,type,q)=>new Promise(r=>c.toBlob(r,type,q));
+/* Save sheet: works everywhere (phones included). Shows the pictures to press-and-hold and save. */
+function showSheet(canvases,fmt,name){
+ const old=document.getElementById("savesheet");if(old)old.remove();
+ const ov=document.createElement("div");ov.id="savesheet";ov.setAttribute("role","dialog");ov.setAttribute("aria-modal","true");
+ ov.style.cssText="position:fixed;inset:0;z-index:9999;background:rgba(10,15,30,.86);overflow:auto;-webkit-overflow-scrolling:touch;padding:16px;display:flex;flex-direction:column;align-items:center;gap:14px";
+ const bar=document.createElement("div");bar.style.cssText="position:sticky;top:0;width:100%;max-width:720px;display:flex;gap:10px;align-items:center;justify-content:space-between;background:#fff;color:#0F1A33;border-radius:16px;padding:12px 14px;box-shadow:0 10px 30px rgba(0,0,0,.3)";
+ const msg=document.createElement("span");msg.style.cssText="font-size:14.5px;line-height:1.4;flex:1";
+ msg.textContent=L5({en:"Press and hold the picture, then choose Save image or Add to Photos. On a computer, right-click it and choose Save image as.",hi:"तस्वीर को दबाकर रखें, फिर Save image या Add to Photos चुनें। कंप्यूटर पर राइट-क्लिक करके Save image as चुनें।",es:"Mantén pulsada la imagen y elige Guardar imagen o Añadir a Fotos. En ordenador, clic derecho y Guardar imagen como.",fr:"Appuyez longuement sur l'image puis choisissez Enregistrer l'image ou Ajouter aux Photos. Sur ordinateur, clic droit puis Enregistrer l'image sous.",ja:"画像を長押しして「画像を保存」または「写真に追加」を選んでください。パソコンでは右クリックで「名前を付けて画像を保存」。"});
+ const cl=document.createElement("button");cl.type="button";cl.textContent=L5({en:"Close",hi:"बंद करें",es:"Cerrar",fr:"Fermer",ja:"閉じる"});cl.style.cssText="min-height:44px;padding:0 18px;border-radius:12px;border:0;background:#0B7F6D;color:#fff;font:inherit;font-weight:700;cursor:pointer";
+ const close=()=>{ov.remove();document.removeEventListener("keydown",esc_)};const esc_=(e)=>{if(e.key==="Escape")close()};cl.onclick=close;document.addEventListener("keydown",esc_);
+ bar.appendChild(msg);bar.appendChild(cl);ov.appendChild(bar);
+ canvases.forEach((c,i)=>{const im=new Image();im.alt=name+(canvases.length>1?" "+(i+1):"");im.style.cssText="width:100%;max-width:720px;height:auto;border-radius:10px;background:#fff;-webkit-touch-callout:default;-webkit-user-select:auto;user-select:auto";
+  im.src=fmt==="png"?c.toDataURL("image/png"):c.toDataURL("image/jpeg",.95);ov.appendChild(im)});
+ document.body.appendChild(ov);cl.focus()}
+async function save(filename,blob,fb){
+ const sheet=()=>{if(fb){showSheet(fb.canvases,fb.fmt,filename);toast(L5({en:"Press and hold the picture to save it",hi:"सेव करने के लिए तस्वीर दबाकर रखें",es:"Mantén pulsada la imagen para guardarla",fr:"Appuyez longuement sur l'image pour l'enregistrer",ja:"画像を長押しして保存"}));return true}toast(t("sav_na"));return false};
+ if(!CAP.dl)return sheet();
+ try{await CAP.dl.save({filename,data:blob});toast(t("sav_ok"));haptic("yes");return true}catch(e){const c=e&&e.code;if(c==="declined"){toast(t("sav_no"));return false}return sheet()}
+}
+const baseName=()=>"review-desk-"+((S.file&&S.file.name||"design").replace(/\.[^.]+$/,"").replace(/[^\w\-]+/g,"-").slice(0,40)||"design");
+async function pdfFrom(canvases,orient){
+ const J=window.jspdf&&window.jspdf.jsPDF;if(!J)throw new Error("pdf");
+ let doc=null;canvases.forEach((c,i)=>{const w=c.width,h=c.height;const o=w>h?"l":"p";const img=c.toDataURL("image/jpeg",.92);
+  if(!doc)doc=new J({orientation:o,unit:"px",format:[w,h],compress:true});else doc.addPage([w,h],o);doc.addImage(img,"JPEG",0,0,w,h)});
+ return doc.output("blob")}
+async function exportDesign(k,btn){
+ btn.disabled=true;toast(t("busy"));
+ try{const c=S.after||S.base;let blob;
+  if(k==="png")blob=await canBlob(c,"image/png");else if(k==="jpg")blob=await canBlob(c,"image/jpeg",.95);else blob=await pdfFrom([c]);
+  await save(baseName()+"-reviewed."+k,blob,{canvases:[c],fmt:k==="png"?"png":"jpg"})}catch(e){try{showSheet([S.after||S.base],k==="png"?"png":"jpg","design")}catch(_){toast(t("sav_na"))}}
+ btn.disabled=false}
+function wrapText(x,text,maxW){const out=[];const useChars=!/\s/.test(text.slice(0,30))&&/[぀-ヿ一-鿿]/.test(text);const tok=useChars?[...text]:text.split(/\s+/);let line="";
+ tok.forEach(w=>{const tt=line?(useChars?line+w:line+" "+w):w;if(x.measureText(tt).width>maxW&&line){out.push(line);line=w}else line=tt});if(line)out.push(line);return out}
+function reportPages(){
+ const W=1240,H=1754,M=80,pages=[];const FONT="'DM Sans','Noto Sans','Noto Sans Devanagari','Noto Sans JP','Segoe UI',system-ui,sans-serif";
+ const R=T[S.lang].rpt||T.en.rpt;
+ const mk=()=>{const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,W,H);pages.push(c);return x};
+ const foot=(x,n)=>{x.fillStyle="#6B7280";x.font="22px "+FONT;x.textAlign="left";x.fillText("Review Desk",M,H-50);x.textAlign="right";x.fillText(R.page+" "+n,W-M,H-50);x.textAlign="left"};
+ let x=mk();x.fillStyle="#16213E";x.fillRect(0,0,W,210);x.fillStyle="#12A08A";x.font="bold 22px "+FONT;x.fillText("REVIEW DESK",M,80);x.fillStyle="#fff";x.font="bold 56px "+FONT;x.fillText(R.title,M,150);
+ let y=290;const row=(a,b)=>{x.fillStyle="#6B7280";x.font="bold 22px "+FONT;x.fillText(a.toUpperCase(),M,y);x.fillStyle="#16213E";x.font="28px "+FONT;const ls=wrapText(x,b,W-2*M-260);ls.slice(0,4).forEach((l,i)=>x.fillText(l,M+260,y+i*38));y+=Math.max(1,Math.min(4,ls.length))*38+14};
+ row(R.date,new Date().toLocaleDateString(S.lang));row(R.meta,T[S.lang].roles[S.role]||"");row(R.type,T[S.lang].types[S.type]||"");row(R.brief,S.brief);
+ const yes=S.findings.filter(f=>S.dec[f.id]==="yes").length,no=S.findings.filter(f=>S.dec[f.id]==="no").length;row(R.sum,R.applied+": "+yes+"   |   "+R.left+": "+no+"   |   "+R.open+": "+(S.findings.length-yes-no));
+ y+=10;const bw=(W-2*M-30)/2,ar=S.base.height/S.base.width;const bh=Math.min(Math.round(bw*ar),H-y-150);const sw=Math.round(bh/ar);
+ x.fillStyle="#6B7280";x.font="bold 22px "+FONT;x.fillText((T[S.lang].before||"Before").toUpperCase(),M,y+4);x.fillText((T[S.lang].after||"After").toUpperCase(),M+bw+30,y+4);y+=18;
+ x.drawImage(S.base,M,y,sw,bh);x.drawImage(S.after||S.base,M+bw+30,y,sw,bh);x.strokeStyle="#E1E5EE";x.lineWidth=2;x.strokeRect(M,y,sw,bh);x.strokeRect(M+bw+30,y,sw,bh);
+ foot(x,1);
+ x=mk();let pn=2;y=110;
+ S.findings.forEach((f,i)=>{
+  const st=S.dec[f.id];const lab=st==="yes"?R.applied:st==="no"?R.left:R.open;const col=st==="yes"?"#1E9E5A":st==="no"?"#D64545":"#6B7280";
+  x.font="26px "+FONT;const dl=wrapText(x,f.detail,W-2*M-60),sl=wrapText(x,f.short,W-2*M-60);
+  const hh=50+sl.length*36+dl.length*34+(f.fix&&f.fix.label?44:0)+(f.source?40:0)+40;
+  if(y+hh>H-120){foot(x,pn);pn++;x=mk();y=110}
+  x.fillStyle="#F3F4F8";x.beginPath();x.roundRect(M,y,W-2*M,hh-14,22);x.fill();x.fillStyle=col;x.beginPath();x.roundRect(M,y,10,hh-14,5);x.fill();
+  x.fillStyle=col;x.font="bold 22px "+FONT;x.fillText((i+1)+".  "+lab.toUpperCase(),M+34,y+44);
+  x.fillStyle="#16213E";x.font="bold 32px "+FONT;let yy=y+88;const tl=wrapText(x,f.title,W-2*M-60);tl.forEach(l=>{x.fillText(l,M+34,yy);yy+=40});
+  x.font="26px "+FONT;x.fillStyle="#586079";sl.forEach(l=>{x.fillText(l,M+34,yy);yy+=36});yy+=6;x.fillStyle="#16213E";dl.forEach(l=>{x.fillText(l,M+34,yy);yy+=34});
+  if(f.fix&&f.fix.label){yy+=10;x.fillStyle="#0B7F6D";x.font="bold 24px "+FONT;x.fillText(R.change+": "+f.fix.label,M+34,yy);yy+=34}
+  if(f.source){x.fillStyle="#6B7280";x.font="italic 22px "+FONT;x.fillText((f.principle?f.principle+", ":"")+f.source,M+34,yy+6)}
+  y+=hh+10});
+ foot(x,pn);return pages}
+async function exportReport(btn){
+ btn.disabled=true;toast(t("busy"));
+ let pages=null;try{pages=reportPages();let blob;try{blob=await pdfFrom(pages)}catch(e){blob=null}
+  if(blob)await save(baseName()+"-report.pdf",blob,{canvases:pages,fmt:"jpg"});else showSheet(pages,"jpg","report")}catch(e){toast(t("sav_na"))}
+ btn.disabled=false}
+/* ---------- assistant ---------- */
+function speakText(txt){
+ if(CAP.tts){try{CAP.tts.speak(txt,{language:S.lang}).catch(()=>{})}catch(e){}return}
+ try{if(window.speechSynthesis){const u=new SpeechSynthesisUtterance(txt);u.lang={en:"en-US",hi:"hi-IN",es:"es-ES",fr:"fr-FR",ja:"ja-JP"}[S.lang];speechSynthesis.cancel();speechSynthesis.speak(u)}}catch(e){}
+}
+const ROLEHINT={student:"a design student: teach step by step with a rule of thumb",junior:"a junior designer: explain the reasoning and typical values",senior:"a senior designer or art director: concise, technical, no basics",free:"a freelancer: client-ready reasoning",owner:"a business owner or founder: plain words tied to customers and results",market:"a marketer or social media manager: first glance, scroll, message and CTA",dev:"a developer or product builder: implementable specs and values",edu:"an educator or reviewer: teachable feedback that names principles"};
+function localAnswer(q){
+ const s=q.toLowerCase(),L=t("la");
+ if(/^\s*(hi|hello|hey|hii+|namaste|hola|bonjour|salut|yo|good (morning|afternoon|evening))\b|नमस्ते|こんにちは/.test(s))return t("hello_a");
+ if(S.findings.length&&/lack|missing|wrong|weak|improv|better|fix|critique|feedback|review|दोष|कमी|falta|manque|足りない|改善/.test(s))return S.findings.slice(0,5).map((f,i)=>(i+1)+". "+f.title+": "+f.short).join("\n");
+ if(/align|spacing|space|margin|padding|grid|hierarch|layout|whitespace|white space/.test(s)&&S.lang==="en")return "Use one shared edge or centre line for related items, keep equal outer margins, and put related things closer together than unrelated ones. Make the most important item clearly the largest or boldest so the eye knows where to start.";
+ if(/contrast|कॉन्ट्रास्ट|コントラスト/.test(s))return L.contrast;
+ if(/tick|cross|apply|टिक|क्रॉस|チェック|marc|coch/.test(s))return L.tick;
+ if(/format|download|pdf|jpg|png|डाउनलोड|ダウンロード|descarg|télécharg|形式|formato/.test(s))return L.format;
+ if(/colou?r|palette|रंग|色|couleur/.test(s))return L.colour;
+ if(/font|type|typo|टाइप|書体|tipograf/.test(s))return L.type;
+ return L.generic;
+}
+function setupAssistant(){
+ const panel=$("#panel"),msgs=$("#msgs"),qs=$("#qs"),inp=$("#askin");
+ const addMsg=(who,txt)=>{const d=document.createElement("div");d.className="m "+who;d.textContent=txt;msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight;return d};
+ const drawQs=()=>{qs.innerHTML="";t("chips").forEach(c=>{const b=document.createElement("button");b.type="button";b.textContent=c;b.onclick=()=>send(c,false);qs.appendChild(b)})};
+ const open=()=>{panel.classList.add("open");if(!msgs.children.length)addMsg("a",t("hello_a"));drawQs();setTimeout(()=>{try{inp.focus({preventScroll:true})}catch(e){}},50)};
+ $("#fab").onclick=()=>{panel.classList.contains("open")?panel.classList.remove("open"):open();haptic("tap")};
+ $("#pclose").onclick=()=>panel.classList.remove("open");
+ $("#spk").onclick=()=>{S.speak=!S.speak;$("#spk").setAttribute("aria-pressed",S.speak);if(!S.speak){try{CAP.tts&&CAP.tts.stop();window.speechSynthesis&&speechSynthesis.cancel()}catch(e){}}};
+ let debounce=null;
+ $("#askmic").onclick=()=>micClick((txt)=>{inp.value=(inp.value+" "+txt).trim();clearTimeout(debounce);debounce=setTimeout(()=>{const q=inp.value.trim();inp.value="";if(q)send(q,true)},1200)});
+ async function send(q,spoken){
+  addMsg("u",q);const th=addMsg("a",t("think"));S.chat.push({role:"user",content:q});
+  let txt=null,why="";
+  try{
+   let sm=CAP.sample;if(!sm){await Promise.race([CAPp.sample,sleep(30000)]);sm=CAP.sample}
+   if(sm){
+    const ctx=S.findings.length?S.findings.map((f,i)=>(i+1)+". "+f.title+" ("+(S.dec[f.id]||"undecided")+")").join("; "):"none yet";
+    const sys="When asked what is lacking or wrong in the design, give a frank, specific critique of the attached image (what you see, what is weak, what to change, in priority order) like an expert art director, not a generic list. You are Desk, a warm, knowledgeable design mentor inside Review Desk, a design review web app. Answer in "+LANGNAME[S.lang]+". If the person greets you (hi, hello, namaste), greet back warmly and invite a design question. Answer ANY design question or doubt: typography, alignment, spacing, grid, layout, colour theory, contrast, hierarchy, branding, logos, posters, social posts, UI and web, print, accessibility, tools, portfolios, critique, careers, and how to use this app. Give a real, specific answer with concrete values or a short example, not a vague one; use 2 to 6 short sentences, or a short numbered list for steps. Match the person's level: "+(ROLEHINT[S.role]||"plain and friendly")+". Define jargon for beginners. If a design image is attached, you may refer to it. If the question has nothing to do with design or the app, answer in one line and steer back kindly. Cite research only from: Legge et al. 1987 and 1990, Beier and Larson 2010 and 2013, Cohen-Or et al. 2006, O'Donovan et al. 2011, Tan et al. 2018, Lindgaard et al. 2006, Reinecke et al. 2013 and 2014, Bylinskii et al. 2017, Chakraborty et al. 2023, Sweller et al. 1998 and 2019, Duan et al. 2024, Wu et al. 2024; otherwise say design fundamentals. Never invent sources. App flow: hello, who you are, design type, short brief, upload JPG or PNG, check points to tick or cross (plus your own change box), apply, before and after, ask for a new version, download (press and hold the picture on phones). Ticked points are applied by an AI recreation and a quick tone edit; the designer's text, logos and photos are kept. Current step: "+S.step+". Persona: "+(S.role||"unknown")+". Design type: "+(S.type||"unknown")+". Brief: "+(S.brief||"none")+". Check points: "+ctx+".";
+    const opts={cache:false,modelTier:"default"};
+    if(CAP.imgOK&&S.base){try{if(!S.chatImg||S.chatImgFor!==S.base){const s=Math.min(1,768/Math.max(S.base.width,S.base.height));const o=document.createElement("canvas");o.width=Math.round(S.base.width*s);o.height=Math.round(S.base.height*s);o.getContext("2d").drawImage(S.base,0,0,o.width,o.height);S.chatImg=await new Promise(r=>o.toBlob(r,"image/jpeg",.8));S.chatImgFor=S.base}opts.images=[S.chatImg]}catch(e){}}
+    const input=[{role:"user",content:sys+"\n\nConversation so far:\n"+S.chat.slice(-8).map(m=>m.role+": "+m.content).join("\n")}];
+    let r;try{r=await sm(input,opts)}catch(e1){if(opts.images&&!(e1&&(e1.code==="not_granted"||e1.code==="rate_limited"))){delete opts.images;r=await sm(input,opts)}else throw e1}
+    txt=((r&&r.text)||"").trim();
+   }else why="the AI connection is not available in this view";
+  }catch(err){txt=null;why=(err&&(err.code||err.message))||"unknown";console.warn("rd-desk",err)}
+  if(!txt){txt=localAnswer(q);if(why)txt+="\n\n("+L5({en:"Live AI answers are off right now: ",hi:"लाइव AI जवाब अभी बंद हैं: ",es:"Las respuestas de IA en vivo están desactivadas: ",fr:"Les réponses IA en direct sont désactivées : ",ja:"AIの回答は現在オフです："})+why+L5({en:". Open this page on claude.ai, sign in and allow Claude when asked.",hi:"। इस पेज को claude.ai पर खोलें, साइन इन करें और पूछे जाने पर Claude को अनुमति दें।",es:". Abre esta página en claude.ai, inicia sesión y permite a Claude cuando se te pida.",fr:". Ouvrez cette page sur claude.ai, connectez-vous et autorisez Claude si demandé.",ja:"。claude.ai でこのページを開き、サインインして Claude を許可してください。"})+")"}
+  th.textContent=txt;S.chat.push({role:"assistant",content:txt});msgs.scrollTop=msgs.scrollHeight;
+  if(S.speak||spoken)speakText(txt);
+ }
+ $("#askf").onsubmit=(e)=>{e.preventDefault();const q=inp.value.trim();if(!q)return;inp.value="";send(q,false)};
+}
+/* ---------- controls ---------- */
+$("#home").onclick=()=>{if(S.step!=="hello"&&S.step!=="apply")go("hello")};
+$("#lang").onchange=(e)=>{S.lang=e.target.value;try{localStorage.setItem("rd.lang",S.lang)}catch(_){ }
+ if(S.step==="scan"||S.step==="apply"){shell();return}render()};
+$("#theme").onclick=()=>{const cur=document.documentElement.dataset.theme?document.documentElement.dataset.theme==="dark":matchMedia("(prefers-color-scheme:dark)").matches;document.documentElement.dataset.theme=cur?"light":"dark";haptic("tap");shell()};
+$("#hap").onclick=()=>{S.haptics=!S.haptics;try{localStorage.setItem("rd.hap",S.haptics?"1":"0")}catch(_){ }$("#hap").setAttribute("aria-pressed",S.haptics);if(S.haptics)haptic("yes")};
+setupAssistant();render(true);
+})();
+</script>
+</body>
+</html>
+
+
+
+
