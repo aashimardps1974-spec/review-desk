@@ -1,4 +1,4 @@
-﻿"""Review Desk, OpenAI edition.
+"""Review Desk, OpenAI edition.
 
 A tiny local server (Python standard library only, nothing to install).
 It serves the app from ./public and forwards three kinds of calls to OpenAI,
@@ -43,7 +43,8 @@ IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-2")
 IMAGE_QUALITY = os.environ.get("OPENAI_IMAGE_QUALITY", "medium")  # low | medium | high
 IMAGE_MODE = os.environ.get("OPENAI_IMAGE_MODE", "auto").strip().lower()  # auto | edit | generate
 PORT = int(os.environ.get("PORT", "8000"))
-HOST = os.environ.get("HOST", "127.0.0.1")  # set HOST=0.0.0.0 when deploying online
+# Render (and most hosts) need 0.0.0.0. Render sets RENDER=true, so no HOST setting is needed there.
+HOST = "0.0.0.0" if os.environ.get("RENDER") else os.environ.get("HOST", "127.0.0.1")
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()  # protects your OpenAI credit when the site is public
 MAX_IMAGES_PER_HOUR = int(os.environ.get("MAX_IMAGES_PER_HOUR", "30"))
 API = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -290,6 +291,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not KEY:
         print("WARNING: OPENAI_API_KEY is not set. Copy .env.example to .env and add your key.")
-    print("Review Desk (OpenAI edition) on http://%s:%d   text=%s  image=%s  password=%s" % (HOST, PORT, TEXT_MODEL, IMAGE_MODEL, "on" if APP_PASSWORD else "off"))
+    print("Review Desk (OpenAI edition) on http://%s:%d   text=%s  image=%s  password=%s" % (HOST, PORT, TEXT_MODEL, IMAGE_MODEL, "on" if APP_PASSWORD else "off"), flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 
