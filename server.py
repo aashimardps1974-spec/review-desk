@@ -255,7 +255,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             path = "/index.html"
         target = (PUBLIC / path.lstrip("/")).resolve()
-        if PUBLIC not in target.parents and target != PUBLIC or not target.is_file():
+        if path == "/index.html" and not target.is_file():  # page uploaded without its folder
+            target = ROOT / "index.html"
+        if (PUBLIC not in target.parents and target != ROOT / "index.html") or not target.is_file():
             self.send_error(404)
             return
         raw = target.read_bytes()
