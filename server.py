@@ -37,7 +37,9 @@ def load_env():
 
 
 load_env()
-KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+KEY = os.environ.get("OPENAI_API_KEY", "").strip().strip('"').strip("'").strip()
+if KEY.startswith("OPENAI_API_KEY="):
+    KEY = KEY.split("=", 1)[1].strip()
 TEXT_MODEL = os.environ.get("OPENAI_TEXT_MODEL", "gpt-4.1")
 IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-2")
 IMAGE_QUALITY = os.environ.get("OPENAI_IMAGE_QUALITY", "medium")  # low | medium | high
@@ -220,6 +222,33 @@ def start_job(data):
     return {"job": jid}
 
 
+HEALTH = {"t": 0.0, "v": None}
+
+
+def health():
+    """Safe to show publicly: only yes/no answers and a short reason, never the key."""
+    if HEALTH["v"] and time.time() - HEALTH["t"] < 30:
+        return HEALTH["v"]
+    v = {"key_present": bool(KEY), "key_starts_with_sk": KEY.startswith("sk-"), "key_works": False,
+         "image_model": IMAGE_MODEL, "image_model_available": False, "password_on": bool(APP_PASSWORD), "problem": ""}
+    if not KEY:
+        v["problem"] = "OPENAI_API_KEY is not set on the host."
+    else:
+        try:
+            req = urllib.request.Request(API + "/models", headers={"Authorization": "Bearer " + KEY})
+            ids = [m.get("id") for m in openai_call(req, 30).get("data", [])]
+            v["key_works"] = True
+            v["image_model_available"] = IMAGE_MODEL in ids
+            if not v["image_model_available"]:
+                v["problem"] = "The image model is not available. Set OPENAI_IMAGE_MODEL to gpt-image-2."
+        except ApiError as e:
+            v["problem"] = "OpenAI refused the key (%s)." % e.code if e.code != "network" else "Cannot reach OpenAI."
+        except Exception:
+            v["problem"] = "The key contains a character that cannot be sent. Paste it again."
+    HEALTH["t"], HEALTH["v"] = time.time(), v
+    return v
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ReviewDesk/1.0"
 
@@ -248,6 +277,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             jid = self.path.split("id=", 1)[-1].split("&", 1)[0]
             self.send_json(200, JOBS.get(jid, {"status": "error", "error": "Job not found. Please try again.", "code": "no_job"}))
+            return
+        if path == "/api/health":
+            self.send_json(200, health())
             return
         if path == "/api/config":
             self.send_json(200, {"password": bool(APP_PASSWORD)})
